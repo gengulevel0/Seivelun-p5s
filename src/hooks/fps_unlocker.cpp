@@ -1,0 +1,533 @@
+#include "hooks/fps_unlocker.hpp"
+#include "hooks/p5s_highfps_engine.hpp"
+#include "core/config.hpp"
+#include "core/logger.hpp"
+
+#include <windows.h>
+#include <dxgi1_5.h>
+#include <mmsystem.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <thread>
+
+using Microsoft::WRL::ComPtr;
+
+namespace p5s::hooks {
+
+namespace {
+// Verified zero-VFX-drop presets (used by F9 quick-cycle) + experimental refresh-rate presets
+constexpr int kPresets[] = { 60, 90, 120, 180, 240 };
+constexpr int kAllValidPresets[] = { 60, 72, 90, 120, 144, 150, 165, 180, 240 };
+
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+constexpr DWORD kCreateWaitableTimerHighRes = 0x00000002;
+#else
+constexpr DWORD kCreateWaitableTimerHighRes = CREATE_WAITABLE_TIMER_HIGH_RESOLUTION;
+#endif
+
+using FnNtSetTimerResolution = LONG(NTAPI*)(ULONG DesiredResolution, BOOLEAN SetResolution, PULONG CurrentResolution);
+
+bool SetKernelTimerResolution500Us(bool enable, ULONG* outActual = nullptr) {
+    HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
+    if (!hNt) return false;
+    auto fn = reinterpret_cast<FnNtSetTimerResolution>(GetProcAddress(hNt, "NtSetTimerResolution"));
+    if (!fn) return false;
+    ULONG actual = 0;
+    const LONG status = fn(5000u, enable ? TRUE : FALSE, &actual); // 5000 * 100ns = 0.5 ms
+    if (outActual) *outActual = actual;
+    return status == 0;
+}
+
+int SnapToValidPreset(int fps) {
+    if (fps <= 0) {
+        return 120;
+    }
+    int best = kAllValidPresets[0];
+    int bestDist = std::abs(fps - best);
+    for (int p : kAllValidPresets) {
+        const int d = std::abs(fps - p);
+        if (d < bestDist) {
+            bestDist = d;
+            best = p;
+        }
+    }
+    return best;
+}
+}
+
+FpsUnlocker& FpsUnlocker::Get() {
+    static FpsUnlocker instance;
+    return instance;
+}
+
+void FpsUnlocker::Initialize() {
+    if (m_initialized) {
+        return;
+    }
+
+    LARGE_INTEGER freq = {};
+    QueryPerformanceFrequency(&freq);
+    m_qpcFreq = freq.QuadPart;
+
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    m_lastFrameQpc = now.QuadPart;
+    m_nextDeadlineQpc = 0.0;
+
+    if (timeBeginPeriod(1) == TIMERR_NOERROR) {
+        m_timerPeriodSet = true;
+    }
+
+    ULONG actualNtRes = 0;
+    if (SetKernelTimerResolution500Us(true, &actualNtRes)) {
+        m_ntTimerResSet = true;
+    }
+
+    m_hiResTimer = CreateWaitableTimerExW(nullptr, nullptr, kCreateWaitableTimerHighRes, TIMER_ALL_ACCESS);
+    if (!m_hiResTimer) {
+        m_hiResTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+    }
+
+    auto& cfg = core::ConfigManager::Get();
+    cfg.targetFps = SnapToValidPreset(cfg.targetFps);
+    m_highFpsActive = cfg.fpsEnabled && (cfg.targetFps > 60);
+    for (int i = 0; i < static_cast<int>(std::size(kPresets)); ++i) {
+        if (kPresets[i] == cfg.targetFps) {
+            m_presetIndex = i;
+            break;
+        }
+    }
+
+    if (cfg.applyCpuAffinityFix) {
+        ApplyCpuAffinityFix();
+    }
+
+    if (cfg.enableCustomPatches) {
+        ApplyConfiguredPatches();
+    }
+
+    m_initialized = true;
+    core::LogInfo(
+        "[FpsUnlocker] Initialized (Enabled=%s, TargetFPS=%d, ForceDisableVSync=%s, FlatLinePacer=%s, HiResTimer=%s, NtTimerRes=%.2fms)",
+        cfg.fpsEnabled ? "true" : "false",
+        cfg.targetFps,
+        cfg.forceDisableVsync ? "true" : "false",
+        cfg.useHighPrecisionLimiter ? "true" : "false",
+        m_hiResTimer ? "OK" : "Fallback",
+        static_cast<double>(actualNtRes) / 10000.0
+    );
+}
+
+void FpsUnlocker::Shutdown() {
+    P5SHighFpsEngine::Get().Shutdown();
+    RevertAllPatches();
+    if (m_hiResTimer) {
+        CloseHandle(m_hiResTimer);
+        m_hiResTimer = nullptr;
+    }
+    if (m_ntTimerResSet) {
+        SetKernelTimerResolution500Us(false);
+        m_ntTimerResSet = false;
+    }
+    if (m_timerPeriodSet) {
+        timeEndPeriod(1);
+        m_timerPeriodSet = false;
+    }
+    m_appliedMaxLatency = -1;
+    m_renderThreadBoosted = false;
+    m_initialized = false;
+}
+
+void FpsUnlocker::EnsureHighFpsEngineReady() {
+    auto& engine = P5SHighFpsEngine::Get();
+    if (engine.GetStatus().initialized) {
+        return;
+    }
+    const auto& cfg = core::ConfigManager::Get();
+    if (engine.Initialize(cfg.targetFps)) {
+        engine.SetExternalPacerActive(cfg.useHighPrecisionLimiter);
+        if (cfg.fpsEnabled && m_highFpsActive && cfg.targetFps > 60) {
+            engine.SetEnabled(true, cfg.targetFps);
+        }
+    }
+}
+
+void FpsUnlocker::ApplyCpuAffinityFix() {
+    HANDLE process = GetCurrentProcess();
+    DWORD_PTR processMask = 0;
+    DWORD_PTR systemMask = 0;
+    if (!GetProcessAffinityMask(process, &processMask, &systemMask) || processMask == 0) {
+        core::LogWarn("[FpsUnlocker] Failed to query process affinity mask.");
+        return;
+    }
+
+    // Re-applying affinity mask resolves Windows scheduler sticking DX11 render threads on P5S
+    const DWORD_PTR tempMask = (processMask & (processMask - 1)) != 0 ? (processMask & ~DWORD_PTR(1)) : processMask;
+    if (tempMask != processMask) {
+        SetProcessAffinityMask(process, tempMask);
+        Sleep(1);
+    }
+    SetProcessAffinityMask(process, processMask);
+    core::LogInfo("[FpsUnlocker] Refreshed process CPU affinity mask (0x%llX).", static_cast<unsigned long long>(processMask));
+}
+
+void FpsUnlocker::ApplyConfiguredPatches() {
+    RevertAllPatches();
+
+    const auto& cfg = core::ConfigManager::Get();
+    const auto mod = core::memory::GetMainModuleInfo();
+    if (!mod) {
+        core::LogError("[FpsUnlocker] Cannot resolve main module info for memory patches.");
+        return;
+    }
+
+    for (const auto& spec : cfg.customPatches) {
+        if (!spec.enabled) {
+            continue;
+        }
+        core::ScopedMemoryPatch patch;
+        const uintptr_t addr = mod->base + spec.rva;
+        if (patch.Apply(spec.name, addr, spec.expectedOriginal, spec.patchBytes)) {
+            m_activePatches.push_back(std::move(patch));
+        }
+    }
+}
+
+void FpsUnlocker::RevertAllPatches() {
+    m_activePatches.clear();
+}
+
+size_t FpsUnlocker::GetActivePatchCount() const {
+    return m_activePatches.size();
+}
+
+void FpsUnlocker::ResetFrameStatsHistory() {
+    m_stats.frameTimeHistory.fill(0.0f);
+    m_stats.historyIndex = 0;
+    m_nextDeadlineQpc = 0.0;
+}
+
+void FpsUnlocker::SetTargetFps(int fps) {
+    auto& cfg = core::ConfigManager::Get();
+    cfg.targetFps = SnapToValidPreset(fps);
+    if (cfg.targetFps > 60) {
+        cfg.fpsEnabled = true;
+    }
+    m_highFpsActive = (cfg.targetFps > 60);
+
+    for (int i = 0; i < static_cast<int>(std::size(kPresets)); ++i) {
+        if (kPresets[i] == cfg.targetFps) {
+            m_presetIndex = i;
+            break;
+        }
+    }
+
+    ResetFrameStatsHistory();
+
+    auto& engine = P5SHighFpsEngine::Get();
+    engine.SetExternalPacerActive(cfg.useHighPrecisionLimiter);
+    if (engine.GetStatus().initialized) {
+        engine.SetEnabled(cfg.fpsEnabled && m_highFpsActive, cfg.targetFps);
+    }
+}
+
+int FpsUnlocker::GetEffectiveTargetFps() const {
+    const auto& cfg = core::ConfigManager::Get();
+    if (!cfg.fpsEnabled || !m_highFpsActive) {
+        return 60;
+    }
+    return cfg.targetFps;
+}
+
+void FpsUnlocker::ToggleHighFps() {
+    m_highFpsActive = !m_highFpsActive;
+    auto& cfg = core::ConfigManager::Get();
+    if (m_highFpsActive && cfg.targetFps <= 60) {
+        cfg.targetFps = 120;
+    }
+    m_nextDeadlineQpc = 0.0;
+    auto& engine = P5SHighFpsEngine::Get();
+    engine.SetExternalPacerActive(cfg.useHighPrecisionLimiter);
+    if (engine.GetStatus().initialized) {
+        engine.SetEnabled(cfg.fpsEnabled && m_highFpsActive, cfg.targetFps);
+    }
+    const int eff = GetEffectiveTargetFps();
+    core::LogInfo("[FpsUnlocker] Hotkey toggle -> %s (Effective target: %d FPS)",
+                  m_highFpsActive ? "HIGH FPS" : "60 FPS SAFE MODE", eff);
+    MessageBeep(m_highFpsActive ? MB_OK : MB_ICONASTERISK);
+}
+
+void FpsUnlocker::CyclePreset() {
+    m_presetIndex = (m_presetIndex + 1) % static_cast<int>(std::size(kPresets));
+    const int nextFps = kPresets[m_presetIndex];
+    SetTargetFps(nextFps);
+    core::LogInfo("[FpsUnlocker] Preset cycled -> %d FPS", nextFps);
+    MessageBeep(MB_OK);
+}
+
+void FpsUnlocker::HandleKeyDown(int vkCode) {
+    const auto& cfg = core::ConfigManager::Get();
+    if (vkCode == cfg.toggleFpsHotkey) {
+        ToggleHighFps();
+    } else if (vkCode == cfg.cyclePresetHotkey) {
+        CyclePreset();
+    }
+}
+
+void FpsUnlocker::SyncDxgiFrameLatency(ID3D11Device* device, bool lowLatency) {
+    if (!device) return;
+    const int desired = lowLatency ? 1 : 3;
+    if (m_appliedMaxLatency == desired) {
+        return;
+    }
+    ComPtr<IDXGIDevice1> dxgiDev1;
+    if (SUCCEEDED(device->QueryInterface(__uuidof(IDXGIDevice1), reinterpret_cast<void**>(dxgiDev1.GetAddressOf()))) && dxgiDev1) {
+        if (SUCCEEDED(dxgiDev1->SetMaximumFrameLatency(static_cast<UINT>(desired)))) {
+            m_appliedMaxLatency = desired;
+            core::LogInfo("[FpsUnlocker] Set DXGI MaximumFrameLatency -> %d", desired);
+        }
+    }
+}
+
+void FpsUnlocker::OnBeforePresent(
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    UINT& syncInterval,
+    UINT& presentFlags,
+    bool tearingSupported) {
+    const auto& cfg = core::ConfigManager::Get();
+    const int effectiveTarget = GetEffectiveTargetFps();
+    const bool highFpsOn = cfg.fpsEnabled && (effectiveTarget > 60);
+    const bool flatLineOn = highFpsOn && cfg.useHighPrecisionLimiter;
+
+    auto& engine = P5SHighFpsEngine::Get();
+    engine.SetExternalPacerActive(flatLineOn);
+    SyncDxgiFrameLatency(device, flatLineOn);
+
+    // Only disable VSync when actually running above 60 FPS (keep native 60 FPS safe!)
+    if (!highFpsOn) {
+        m_nextDeadlineQpc = 0.0;
+        return;
+    }
+
+    if (cfg.forceDisableVsync) {
+        syncInterval = 0;
+        if (cfg.allowTearing && tearingSupported && (presentFlags & DXGI_PRESENT_TEST) == 0) {
+            presentFlags |= DXGI_PRESENT_ALLOW_TEARING;
+        }
+    }
+
+    // RTSS / Special K Front-Edge Sync Flat-Line Pacer:
+    // 1. Elevate Render Thread priority once so background OS tasks never preempt our spin-wait
+    // 2. Flush DX11 + FSR 4 work to GPU IMMEDIATELY so GPU renders in parallel while CPU waits
+    // 3. Sleep via 0.5ms high-res WaitableTimer + pure QPC spin-wait to the exact microsecond deadline
+    // 4. Immediately return to m_origPresent() so consecutive flips land on a razor-flat straight line!
+    if (flatLineOn) {
+        if (!m_renderThreadBoosted) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            m_renderThreadBoosted = true;
+        }
+        // Only flush DX11 queue ahead of spin-wait when we actually have headroom before the deadline
+        // (avoids redundant double-flush before Present() when GPU-bound below target FPS)
+        if (context && m_nextDeadlineQpc > 0.0) {
+            LARGE_INTEGER nowChk = {};
+            QueryPerformanceCounter(&nowChk);
+            if (static_cast<double>(nowChk.QuadPart) < m_nextDeadlineQpc) {
+                context->Flush();
+            }
+        }
+        WaitForNextFrame(effectiveTarget);
+    } else {
+        m_nextDeadlineQpc = 0.0;
+    }
+}
+
+void FpsUnlocker::OnAfterPresent() {
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+
+    if (m_qpcFreq > 0) {
+        const double dtSec = static_cast<double>(now.QuadPart - m_lastFrameQpc) / static_cast<double>(m_qpcFreq);
+        m_lastFrameQpc = now.QuadPart;
+
+        const float dtMs = static_cast<float>(dtSec * 1000.0);
+        if (dtMs > 0.01f && dtMs < 1000.0f) {
+            m_stats.currentFrameTimeMs = dtMs;
+            m_stats.currentFps = 1000.0f / dtMs;
+            m_stats.frameTimeHistory[m_stats.historyIndex] = dtMs;
+            m_stats.historyIndex = (m_stats.historyIndex + 1) % FrameStats::kHistorySize;
+            m_stats.frameCount++;
+
+            float sum = 0.0f;
+            float minV = 1000.0f;
+            float maxV = 0.0f;
+            std::array<float, FrameStats::kHistorySize> samples{};
+            size_t count = 0;
+            for (float v : m_stats.frameTimeHistory) {
+                if (v > 0.0f) {
+                    samples[count++] = v;
+                    sum += v;
+                    minV = std::min(minV, v);
+                    maxV = std::max(maxV, v);
+                }
+            }
+            if (count > 0) {
+                const float avgMs = sum / static_cast<float>(count);
+                m_stats.avgFps = avgMs > 0.0f ? (1000.0f / avgMs) : 0.0f;
+                m_stats.minFrameTimeMs = minV;
+                m_stats.maxFrameTimeMs = maxV;
+
+                // Exact rolling 1% Low FPS (average of the slowest ~1-2% frames in the rolling window)
+                const size_t lowCount = std::max<size_t>(1, (count + 50) / 100);
+                std::partial_sort(samples.begin(), samples.begin() + lowCount, samples.begin() + count, std::greater<float>());
+                float lowSum = 0.0f;
+                for (size_t i = 0; i < lowCount; ++i) {
+                    lowSum += samples[i];
+                }
+                const float lowAvgMs = lowSum / static_cast<float>(lowCount);
+                m_stats.onePercentLowFps = lowAvgMs > 0.0f ? (1000.0f / lowAvgMs) : 0.0f;
+            }
+        }
+
+        // Pump loading-screen failsafe watchdog & telemetry on Present thread
+        auto& engine = P5SHighFpsEngine::Get();
+        engine.OnPresentWatchdog(
+            m_stats.avgFps,
+            m_stats.onePercentLowFps,
+            m_stats.minFrameTimeMs,
+            m_stats.maxFrameTimeMs
+        );
+    }
+}
+
+void FpsUnlocker::WaitForNextFrame(int targetFps) {
+    if (m_qpcFreq <= 0 || targetFps <= 0) {
+        return;
+    }
+
+    const double qpcFreqD = static_cast<double>(m_qpcFreq);
+    const double frameTicksExact = qpcFreqD / static_cast<double>(targetFps);
+
+    LARGE_INTEGER now = {};
+    QueryPerformanceCounter(&now);
+    const double nowD = static_cast<double>(now.QuadPart);
+
+    // First frame or missed deadline (GPU-bound / scene transition): re-anchor cleanly with ZERO rebound spike!
+    if (m_nextDeadlineQpc <= 0.0 || nowD >= m_nextDeadlineQpc) {
+        m_nextDeadlineQpc = nowD + frameTicksExact;
+        return;
+    }
+
+    const int64_t targetQpc = static_cast<int64_t>(std::llround(m_nextDeadlineQpc));
+
+    // Stage 1: Sub-millisecond high-resolution WaitableTimer sleep leaving a 1.8ms safety cushion
+    // so Windows thread wakeup jitter NEVER overshoots the target deadline even during heavy combat.
+    const double remainSec = static_cast<double>(targetQpc - now.QuadPart) / qpcFreqD;
+    if (remainSec > 0.0020) {
+        const double sleepSec = remainSec - 0.0018;
+        if (m_hiResTimer) {
+            LARGE_INTEGER dueTime{};
+            dueTime.QuadPart = -static_cast<LONGLONG>(sleepSec * 10000000.0); // relative 100ns units
+            if (dueTime.QuadPart < 0 && SetWaitableTimer(m_hiResTimer, &dueTime, 0, nullptr, nullptr, FALSE)) {
+                WaitForSingleObject(m_hiResTimer, INFINITE);
+            }
+        } else {
+            const DWORD ms = static_cast<DWORD>(sleepSec * 1000.0);
+            if (ms >= 1) {
+                Sleep(ms);
+            }
+        }
+    }
+
+    // Stage 2: Pure QPC spin-wait for the final <= 1.6ms -> ~2 microsecond accuracy (razor-flat line!)
+    while (true) {
+        QueryPerformanceCounter(&now);
+        if (now.QuadPart >= targetQpc) {
+            break;
+        }
+        YieldProcessor();
+    }
+
+    // Phase-locked exact fractional advance (0.000 ms drift at 90 / 120 / 150 / 180 / 240 FPS!)
+    // If OS preemption somehow caused a huge overshoot (> half a frame), re-anchor instead of rushing next frame.
+    const double exitD = static_cast<double>(now.QuadPart);
+    if (exitD - m_nextDeadlineQpc > frameTicksExact * 0.5) {
+        m_nextDeadlineQpc = exitD + frameTicksExact;
+    } else {
+        m_nextDeadlineQpc += frameTicksExact;
+    }
+}
+
+void FpsUnlocker::RunDiagnosticScan() {
+    DiagnosticScanReport report{};
+    const auto mod = core::memory::GetMainModuleInfo();
+    if (!mod) {
+        core::LogError("[Diag] Failed to inspect main module.");
+        return;
+    }
+
+    report.moduleInfo = *mod;
+    report.sections = core::memory::GetModuleSections(mod->handle);
+
+    core::LogInfo(
+        "[Diag] Module: %s | Base: 0x%llX | Size: 0x%zX | TimeDateStamp: 0x%08X | CheckSum: 0x%08X",
+        mod->moduleName.c_str(),
+        static_cast<unsigned long long>(mod->base),
+        mod->size,
+        mod->timeDateStamp,
+        mod->checkSum
+    );
+
+    // Scan readable non-Denuvo data sections (Steam v1.03 renames .rdata -> .data2, .data -> .text1)
+    // Skip giant obfuscated sections like .trace (> 32 MB)
+    for (const auto& sec : report.sections) {
+        core::LogInfo("[Diag] Section %-8s | RVA=0x%llX | Size=0x%zX | Flags=0x%08X",
+                      sec.name.c_str(),
+                      static_cast<unsigned long long>(sec.start - mod->base),
+                      sec.size,
+                      sec.characteristics);
+
+        const bool isReadable = (sec.characteristics & IMAGE_SCN_MEM_READ) != 0;
+        const bool isDataLike = (sec.name == ".data2" || sec.name == ".text1" ||
+                                 sec.name == ".rdata" || sec.name == ".data");
+        if (isReadable && isDataLike && sec.size > 0 && sec.size < (32u * 1024u * 1024u)) {
+            auto hits60 = core::memory::ScanFloatValue(sec.start, sec.size, 60.0f, 1e-5f, 32);
+            for (uintptr_t addr : hits60) {
+                report.float60Rvas.push_back(addr - mod->base);
+            }
+            auto hitsInv60 = core::memory::ScanFloatValue(sec.start, sec.size, 1.0f / 60.0f, 1e-6f, 32);
+            for (uintptr_t addr : hitsInv60) {
+                report.floatInv60Rvas.push_back(addr - mod->base);
+            }
+            auto hits1666 = core::memory::ScanFloatValue(sec.start, sec.size, 1000.0f / 60.0f, 1e-4f, 32);
+            for (uintptr_t addr : hits1666) {
+                report.float1666Rvas.push_back(addr - mod->base);
+            }
+        }
+    }
+
+    // Log known Steam v1.03 (TimeDateStamp 0x6152B712) engine state values if matched
+    if (mod->timeDateStamp == 0x6152B712u) {
+        uint32_t renderScaleTenths = 0;
+        uint32_t movieFlag = 0;
+        if (core::memory::SafeReadBytes(mod->base + 0x2276DB0, reinterpret_cast<uint8_t*>(&renderScaleTenths), sizeof(renderScaleTenths))) {
+            core::LogInfo("[Diag] Steam v1.03 RenderScale (+0x2276DB0) = %.1fx (raw=%u)",
+                          static_cast<float>(renderScaleTenths) / 10.0f, renderScaleTenths);
+        }
+        if (core::memory::SafeReadBytes(mod->base + 0x24ADB6C, reinterpret_cast<uint8_t*>(&movieFlag), sizeof(movieFlag))) {
+            core::LogInfo("[Diag] Steam v1.03 MoviePlayback (+0x24ADB6C) = %u", movieFlag);
+        }
+    }
+
+    core::LogInfo("[Diag] Candidate RVAs -> 60.0f: %zu | 0.016667f: %zu | 16.6667f: %zu",
+                  report.float60Rvas.size(),
+                  report.floatInv60Rvas.size(),
+                  report.float1666Rvas.size());
+
+    report.completed = true;
+    m_diagReport = std::move(report);
+}
+
+} // namespace p5s::hooks

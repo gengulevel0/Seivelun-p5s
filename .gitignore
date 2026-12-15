@@ -1,0 +1,40 @@
+# Build outputs & intermediate files
+build/
+dist/
+out/
+work_4k_ui/
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.obj
+*.dll
+*.asi
+*.exe
+*.bin
+
+# Third-party SDKs & vendored dependencies (fetch or obtain from vendor)
+# MinHook & Dear ImGui are automatically fetched by CMake FetchContent.
+# AMD FidelityFX SDK, NVIDIA DLSS SDK, and Intel XeSS SDK must be placed locally under third_party/.
+third_party/dlss/
+third_party/ffx-sdk/
+third_party/xess/
+third_party/imgui/
+third_party/minhook/
+tools/bin/
+
+# Release archives & media
+*.zip
+*.7z
+*.rar
+*.mp4
+*.mkv
+
+# Local game installation & runtime artifacts
+P5S/
+*.log
+Seivelun.ini
+P5SMod.ini
+.vs/
+.vscode/
+.idea/

@@ -1,0 +1,26 @@
+Third-Party Licenses & Attributions
+===================================
+
+1. MinHook (https://github.com/TsudaKageyu/minhook)
+   License: BSD-2-Clause License
+
+2. Dear ImGui (https://github.com/ocornut/imgui)
+   License: MIT License
+
+3. P5SHighFps (https://github.com/Jutsu-Senseii/P5SHighFps)
+   Steam v1.03 Persona 5 Strikers high-framerate engine timing addresses,
+   code cave stubs, and simulation/UI/gauge/camera fix logic ported to C++.
+   License: MIT License
+   Copyright (c) 2026 The P5SHighFps authors
+
+4. AMD FidelityFX SDK v2.4.0 (https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
+   FSR 4.1.2 Upscaler headers and signed DX12 runtime binaries.
+   License: MIT License (Copyright (C) 2026 Advanced Micro Devices, Inc.)
+
+5. NVIDIA DLSS SDK v310.9.16 (https://github.com/NVIDIA/DLSS)
+   NGX D3D11 headers, static loader library, and DLSS runtime binary.
+   License: NVIDIA DLSS SDK License (Copyright (c) NVIDIA CORPORATION & AFFILIATES)
+
+6. Intel XeSS SDK v2.x (https://github.com/intel/xess)
+   XeSS D3D12 headers and runtime library (`libxess.dll`).
+   License: Intel XeSS SDK License (Copyright (c) Intel Corporation)
