@@ -394,6 +394,12 @@ void P5SDisplayFeatures::NotifyBattleHudMaskChanged() {
     RestoreHiddenA8Flags();
 }
 
+void P5SDisplayFeatures::SetProjectionJitter(bool active, float m20Offset, float m21Offset) {
+    m_projJitterM20.store(active ? m20Offset : 0.0f, std::memory_order_relaxed);
+    m_projJitterM21.store(active ? m21Offset : 0.0f, std::memory_order_relaxed);
+    m_projJitterActive.store(active, std::memory_order_release);
+}
+
 float* __fastcall P5SDisplayFeatures::DetourBuildPerspective(
     float* outMat,
     float fovY,
@@ -405,8 +411,10 @@ float* __fastcall P5SDisplayFeatures::DetourBuildPerspective(
     const auto& self = P5SDisplayFeatures::Get();
     const auto& cfg = core::ConfigManager::Get();
 
+    const bool isMainCameraAspect = (aspect >= 1.70f && aspect <= 1.85f);
+
     // Only touch standard 16:9 game cameras (never shadow maps, cube maps, or 1:1 offscreen cameras)
-    if (aspect >= 1.70f && aspect <= 1.85f) {
+    if (isMainCameraAspect) {
         const uint32_t w = self.m_displayW.load(std::memory_order_relaxed);
         const uint32_t h = self.m_displayH.load(std::memory_order_relaxed);
         if (cfg.ultrawideFixFov && w > 0 && h > 0) {
@@ -427,7 +435,21 @@ float* __fastcall P5SDisplayFeatures::DetourBuildPerspective(
         }
     }
 
-    return g_origBuildPerspective(outMat, fovY, aspect, nearZ, farZ, flags, zoomScale);
+    float* ret = g_origBuildPerspective(outMat, fovY, aspect, nearZ, farZ, flags, zoomScale);
+
+    // Inject subpixel temporal upscaler jitter directly into the RH perspective matrix (m[2][0], m[2][1])
+    // when active: keeps clipPos, SV_Position, Depth, 2nd-pass reflective floors, and InvViewProj 100% aligned.
+    if (isMainCameraAspect && outMat && self.m_projJitterActive.load(std::memory_order_acquire)) {
+        if (std::fabs(outMat[11] + 1.0f) < 1e-4f) {
+            outMat[8] += self.m_projJitterM20.load(std::memory_order_relaxed);
+            outMat[9] += self.m_projJitterM21.load(std::memory_order_relaxed);
+            if (!const_cast<P5SDisplayFeatures&>(self).m_loggedProjJitter.exchange(true, std::memory_order_relaxed)) {
+                core::LogInfo("[Display] Projection-matrix subpixel jitter active (+0xB3F8E0).");
+            }
+        }
+    }
+
+    return ret;
 }
 
 void __fastcall P5SDisplayFeatures::DetourLayoutSubmit(void* layoutSelf) {
@@ -501,6 +523,7 @@ DisplayFeaturesStatus P5SDisplayFeatures::GetStatus() const {
 }
 
 void P5SDisplayFeatures::Shutdown() {
+    SetProjectionJitter(false, 0.0f, 0.0f);
     RestoreHiddenA8Flags();
     if (m_customResPatched) {
         ApplyCustomResolution(false, 0, 0, false);

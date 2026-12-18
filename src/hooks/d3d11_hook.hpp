@@ -119,6 +119,8 @@ private:
     bool m_renderReady = false;
     bool m_autoDiagDone = false;
     uint64_t m_presentFrames = 0;
+    uint64_t m_startupScaleSyncStartMs = 0;
+    uint32_t m_startupScaleSyncCount = 0;
     int64_t m_lastFrameQpc = 0;
     int64_t m_qpcFreq = 0;
     GraphicsInfo m_gpuInfo{};

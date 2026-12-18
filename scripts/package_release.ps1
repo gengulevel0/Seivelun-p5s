@@ -67,9 +67,10 @@ try {
         $stageSub = Join-Path $stageDir "Seivelun"
         New-Item -ItemType Directory -Force -Path $stageSub | Out-Null
 
-        # Release archives intentionally contain ONLY xinput1_3.dll and Seivelun\<upscaler DLLs>
-        # (no extra LICENSE/README/TXT files, avoiding collisions with the game's license\ directory).
+        # Release archives contain xinput1_3.dll, Seivelun\<upscaler DLLs>, and README.md
+        # (intentionally excluding root LICENSE to avoid colliding with the vanilla game's license\ directory).
         Copy-Item $proxyDllPath (Join-Path $stageDir "xinput1_3.dll") -Force
+        Copy-Item (Join-Path $RepoRoot "README.md") (Join-Path $stageDir "README.md") -Force
 
         foreach ($dll in $v.Dlls) {
             $srcDll = Join-Path $seivelunDir $dll
@@ -84,7 +85,7 @@ try {
         if (Test-Path $zipPath) {
             Remove-Item $zipPath -Force
         }
-        Compress-Archive -Path (Join-Path $stageDir "xinput1_3.dll"), $stageSub -DestinationPath $zipPath -CompressionLevel Optimal
+        Compress-Archive -Path (Join-Path $stageDir "xinput1_3.dll"), (Join-Path $stageDir "README.md"), $stageSub -DestinationPath $zipPath -CompressionLevel Optimal
         $sizeMB = [math]::Round((Get-Item $zipPath).Length / 1MB, 2)
         Write-Host "[Package] Created $($v.Name) ($sizeMB MB)" -ForegroundColor Green
     }

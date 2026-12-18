@@ -44,6 +44,12 @@ public:
     // Call whenever any individual Battle HUD checkbox changes so newly unhidden A8h layers restore cleanly.
     void NotifyBattleHudMaskChanged();
 
+    // Subpixel projection-matrix jitter for temporal upscalers (FSR4/DLSS/XeSS):
+    // shifts clip-space directly in CView::BuildPerspectiveMatrix (+0xB3F8E0) so G-Buffer,
+    // 2nd-pass reflective floors, SSR, decals, and InvViewProj stay 100% aligned with zero flicker.
+    void SetProjectionJitter(bool active, float m20Offset, float m21Offset);
+    bool IsProjectionJitterSupported() const { return m_fovHookActive; }
+
     DisplayFeaturesStatus GetStatus() const;
     void Shutdown();
 
@@ -84,6 +90,10 @@ private:
     std::atomic<uint32_t> m_displayW{1920};
     std::atomic<uint32_t> m_displayH{1080};
     std::atomic<uint32_t> m_hiddenCountLastSec{0};
+    std::atomic<bool>     m_projJitterActive{false};
+    std::atomic<float>    m_projJitterM20{0.0f};
+    std::atomic<float>    m_projJitterM21{0.0f};
+    std::atomic<bool>     m_loggedProjJitter{false};
 
     std::mutex m_a8Mutex;
     std::unordered_set<uintptr_t> m_maskedA8Layouts;

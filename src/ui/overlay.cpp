@@ -1233,6 +1233,7 @@ void Overlay::DrawUpscalerBranch() {
         cfg.upscalerBackend = static_cast<core::UpscalerBackend>(backendIdx);
         core::LogInfo("[Overlay] User selected Upscaler Backend -> %d", backendIdx);
         pipeline.RequestHistoryReset();
+        core::ConfigManager::Save();
     }
 
     if (cfg.upscalerBackend == core::UpscalerBackend::DLSS) {
@@ -1282,6 +1283,7 @@ void Overlay::DrawUpscalerBranch() {
         } else {
             pipeline.RequestHistoryReset();
         }
+        core::ConfigManager::Save();
     };
 
     int qualityIdx = static_cast<int>(cfg.upscalerQuality);
@@ -1376,6 +1378,7 @@ void Overlay::DrawUpscalerBranch() {
             if (ImGui::Button(Tr(StrId::BtnApplyFineScale))) {
                 cfg.upscalerQuality = hooks::P5SRenderScaleController::QualityFromTenths(static_cast<uint32_t>(customTenths));
                 rsCtrl.ApplyHotSwitch(static_cast<uint32_t>(customTenths), true);
+                core::ConfigManager::Save();
             }
         }
 

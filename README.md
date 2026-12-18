@@ -1,8 +1,8 @@
-# Seivelun Framework (`Seivelun-p5s`) v1.4.1
+# Seivelun Framework (`Seivelun-p5s`) v1.4.2
 
 面向 **《女神异闻录5 乱战：魅影攻手》（Persona 5 Strikers / Steam v1.03 x64）** 的模块化 C++20 图形、性能与原生插件框架。
 
-> **⚠️ 从 `v1.4.0` 及更早版本升级必看**：`v1.4.1` 已将主入口 DLL 从 `dinput8.dll` 切换为 `xinput1_3.dll`，升级前请务必**先删除游戏根目录下的旧版 `dinput8.dll`**，再解压新版文件！（框架已内置旧版残留检测与进程互斥保护，误留时会自动弹窗提醒并防止崩溃。）
+> **⚠️ 从 `v1.4.0` 及更早版本升级必看**：`v1.4.1+` 已将主入口 DLL 从 `dinput8.dll` 切换为 `xinput1_3.dll`，升级前请务必**先删除游戏根目录下的旧版 `dinput8.dll`**，再解压新版文件！（框架已内置旧版残留检测与进程互斥保护，误留时会自动弹窗提醒并防止崩溃。）
 
 - **作者**：更古Level0
 - **Bilibili**：https://space.bilibili.com/409561082
@@ -58,7 +58,7 @@
 
 ## 极简安装指南（仅 1 个 DLL + 1 个文件夹）
 
-将压缩包解压至 Steam P5S 游戏根目录（与 `game.exe` 同级）。发布包**仅包含 `xinput1_3.dll` 与 `Seivelun\` 文件夹**（无多余文档文件，不会与游戏原版 `license\` 目录或常见 `dinput8.dll` MOD 产生文件名冲突）：
+将压缩包解压至 Steam P5S 游戏根目录（与 `game.exe` 同级）。发布包包含 `xinput1_3.dll`、`Seivelun\` 文件夹与 `README.md`（已移除会与游戏原版 `license\` 目录重名冲突的 `LICENSE` 文件，且避让常见 `dinput8.dll` MOD）：
 
 ```text
 <P5S 游戏根目录>\

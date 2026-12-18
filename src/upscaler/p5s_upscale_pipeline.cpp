@@ -1,4 +1,5 @@
 #include "upscaler/p5s_upscale_pipeline.hpp"
+#include "hooks/p5s_display_features.hpp"
 #include "core/logger.hpp"
 
 #include <d3dcompiler.h>
@@ -152,9 +153,11 @@ struct ReprojData
 
 cbuffer PrepParams : register(b0)
 {
-    float2 gJitterPx;
+    float2 gCurrJitterPx;
+    float2 gPrevJitterPx;
     uint   gEnableMv;
-    uint   gPad;
+    uint   gProjJitterMode;
+    uint2  gPad;
 };
 
 Texture2D<float4>           gColorIn : register(t0);
@@ -187,18 +190,40 @@ void CSMain(uint3 dtid : SV_DispatchThreadID)
     float2 mv = float2(0.0, 0.0);
     if (gEnableMv != 0 && gReproj[0].flags.x != 0)
     {
-        float2 uvUnj = (float2(dtid.xy) + 0.5 - gJitterPx) / float2(w, h);
         float4x4 reproj = float4x4(gReproj[0].r0, gReproj[0].r1, gReproj[0].r2, gReproj[0].r3);
-        float4 clipCurr = float4(uvUnj.x * 2.0 - 1.0, 1.0 - uvUnj.y * 2.0, max(dep, 1e-6), 1.0);
-        float4 clipPrev = mul(clipCurr, reproj);
-        if (abs(clipPrev.w) > 1e-5)
+        if (gProjJitterMode != 0)
         {
-            float2 ndcPrev = clipPrev.xy / clipPrev.w;
-            float2 uvPrev = float2(ndcPrev.x * 0.5 + 0.5, 0.5 - ndcPrev.y * 0.5);
-            float2 rawMv = uvPrev - uvUnj;
-            if (all(isfinite(rawMv)) && abs(rawMv.x) < 1.0 && abs(rawMv.y) < 1.0)
+            // Projection-matrix jitter is baked into both currVP and prevVP:
+            // unproject directly from the jittered screen pixel, then remove (curr - prev) jitter
+            // to yield exact unjittered motion vectors (prevUV - currUV).
+            float2 uvCurrJit = (float2(dtid.xy) + 0.5) / float2(w, h);
+            float4 clipCurr = float4(uvCurrJit.x * 2.0 - 1.0, 1.0 - uvCurrJit.y * 2.0, max(dep, 1e-6), 1.0);
+            float4 clipPrev = mul(clipCurr, reproj);
+            if (abs(clipPrev.w) > 1e-5)
             {
-                mv = rawMv;
+                float2 ndcPrev = clipPrev.xy / clipPrev.w;
+                float2 uvPrevJit = float2(ndcPrev.x * 0.5 + 0.5, 0.5 - ndcPrev.y * 0.5);
+                float2 rawMv = (uvPrevJit - uvCurrJit) + (gCurrJitterPx - gPrevJitterPx) / float2(w, h);
+                if (all(isfinite(rawMv)) && abs(rawMv.x) < 1.0 && abs(rawMv.y) < 1.0)
+                {
+                    mv = rawMv;
+                }
+            }
+        }
+        else
+        {
+            float2 uvUnj = (float2(dtid.xy) + 0.5 - gCurrJitterPx) / float2(w, h);
+            float4 clipCurr = float4(uvUnj.x * 2.0 - 1.0, 1.0 - uvUnj.y * 2.0, max(dep, 1e-6), 1.0);
+            float4 clipPrev = mul(clipCurr, reproj);
+            if (abs(clipPrev.w) > 1e-5)
+            {
+                float2 ndcPrev = clipPrev.xy / clipPrev.w;
+                float2 uvPrev = float2(ndcPrev.x * 0.5 + 0.5, 0.5 - ndcPrev.y * 0.5);
+                float2 rawMv = uvPrev - uvUnj;
+                if (all(isfinite(rawMv)) && abs(rawMv.x) < 1.0 && abs(rawMv.y) < 1.0)
+                {
+                    mv = rawMv;
+                }
             }
         }
     }
@@ -428,7 +453,7 @@ bool P5SUpscalePipeline::EnsureCameraBuffers() {
     m_device->CreateBuffer(&cbDesc, nullptr, m_prevCameraSnapBuf.ReleaseAndGetAddressOf());
 
     D3D11_BUFFER_DESC paramsDesc{};
-    paramsDesc.ByteWidth = 16;
+    paramsDesc.ByteWidth = 32;
     paramsDesc.Usage = D3D11_USAGE_DEFAULT;
     paramsDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
     m_device->CreateBuffer(&paramsDesc, nullptr, m_prepParamsCb.ReleaseAndGetAddressOf());
@@ -492,6 +517,7 @@ bool P5SUpscalePipeline::Initialize(ID3D11Device* device, ID3D11DeviceContext* i
 
 void P5SUpscalePipeline::Shutdown() {
     std::lock_guard<std::mutex> lock(m_mutex);
+    hooks::P5SDisplayFeatures::Get().SetProjectionJitter(false, 0.0f, 0.0f);
     m_cachedColorSrv.Reset();
     m_cachedColorKey = nullptr;
     m_cachedColorFmt = DXGI_FORMAT_UNKNOWN;
@@ -568,6 +594,8 @@ void P5SUpscalePipeline::OnResizeBuffers() {
     m_bgraMirrorHasValidContent = false;
     m_saw3DDepthClearThisFrame = false;
     m_hasPrevCameraSnap = false;
+    m_prevMvJitterX = 0.0f;
+    m_prevMvJitterY = 0.0f;
     m_capturedCameraThis3DFrame = false;
     m_loggedFirstIntercept = false;
     m_forceResetNextFrame = true;
@@ -575,6 +603,7 @@ void P5SUpscalePipeline::OnResizeBuffers() {
 
 void P5SUpscalePipeline::OnRenderScaleHotSwitched() {
     std::lock_guard<std::mutex> lock(m_mutex);
+    hooks::P5SDisplayFeatures::Get().SetProjectionJitter(false, 0.0f, 0.0f);
     m_cachedColorSrv.Reset();
     m_cachedColorKey = nullptr;
     m_cachedColorFmt = DXGI_FORMAT_UNKNOWN;
@@ -597,6 +626,8 @@ void P5SUpscalePipeline::OnRenderScaleHotSwitched() {
     m_bgraMirrorHasValidContent = false;
     m_saw3DDepthClearThisFrame = false;
     m_hasPrevCameraSnap = false;
+    m_prevMvJitterX = 0.0f;
+    m_prevMvJitterY = 0.0f;
     m_capturedCameraThis3DFrame = false;
     m_loggedFirstIntercept = false;
     m_consecutiveErrors = 0;
@@ -626,9 +657,66 @@ void P5SUpscalePipeline::OnBeginFrame(IDXGISwapChain* swapChain, float frameTime
         }
     }
 
-    const bool upscalerOn = (core::ConfigManager::Get().upscalerBackend != core::UpscalerBackend::None);
+    const auto backend = core::ConfigManager::Get().upscalerBackend;
+    if (backend != m_lastBackend) {
+        m_lastBackend = backend;
+        m_mirrorHasValidContent = false;
+        m_bgraMirrorHasValidContent = false;
+        m_hasPrevCameraSnap = false;
+        m_prevMvJitterX = 0.0f;
+        m_prevMvJitterY = 0.0f;
+        m_forceResetNextFrame = true;
+        m_consecutiveErrors = 0;
+    }
+
+    const bool upscalerOn = (backend != core::UpscalerBackend::None);
+    const bool useProjJitter =
+        upscalerOn && m_enableJitter &&
+        m_sceneDepthW > 0 && m_sceneDepthH > 0 &&
+        hooks::P5SDisplayFeatures::Get().IsProjectionJitterSupported();
+
+    if (useProjJitter) {
+        const float scale = (m_displayW > 0)
+            ? std::max(1.0f, static_cast<float>(m_displayW) / static_cast<float>(m_sceneDepthW))
+            : 1.0f;
+        const uint32_t phaseCount = std::clamp<uint32_t>(
+            static_cast<uint32_t>(std::ceil(8.0f * scale * scale)), 8u, 32u
+        );
+        const uint32_t haltonIdx = (m_jitterIndex % phaseCount) + 1u;
+        m_jitterIndex++;
+        const float ssScaleX = (m_displayW > 0 && m_sceneDepthW > m_displayW)
+            ? (static_cast<float>(m_sceneDepthW) / static_cast<float>(m_displayW)) : 1.0f;
+        const float ssScaleY = (m_displayH > 0 && m_sceneDepthH > m_displayH)
+            ? (static_cast<float>(m_sceneDepthH) / static_cast<float>(m_displayH)) : 1.0f;
+
+        // Symmetrical [-0.5, +0.5) Halton(2,3) jitter directly in CView::BuildPerspectiveMatrix (m[2][0], m[2][1]):
+        // 100% consistent across all 3D geometry (including 6-index quads), 2nd-pass reflective floors,
+        // SSR, decals, and InvViewProj — zero RSSetViewports jitter, zero negative-viewport dropout/flicker!
+        const float jxRender = HaltonSequence(haltonIdx, 2u) - 0.5f;
+        const float jyRender = HaltonSequence(haltonIdx, 3u) - 0.5f;
+        const float m20 = -2.0f * jxRender / static_cast<float>(m_sceneDepthW);
+        const float m21 = +2.0f * jyRender / static_cast<float>(m_sceneDepthH);
+        hooks::P5SDisplayFeatures::Get().SetProjectionJitter(true, m20, m21);
+
+        m_recUsedProjJitter = true;
+        m_recJitterX   = jxRender / ssScaleX;
+        m_recJitterY   = jyRender / ssScaleY;
+        m_recVpJitterX = m_recJitterX;
+        m_recVpJitterY = m_recJitterY;
+        m_atomicCanJitter.store(false, std::memory_order_relaxed);
+    } else {
+        hooks::P5SDisplayFeatures::Get().SetProjectionJitter(false, 0.0f, 0.0f);
+        m_recUsedProjJitter = false;
+        if (!upscalerOn || !m_enableJitter) {
+            m_recJitterX = 0.0f;
+            m_recJitterY = 0.0f;
+            m_recVpJitterX = 0.0f;
+            m_recVpJitterY = 0.0f;
+        }
+        m_atomicCanJitter.store(upscalerOn && m_enableJitter && m_sceneDepthW > 0, std::memory_order_relaxed);
+    }
+
     m_atomicCamSnapDst.store(m_cameraSnapBuf.Get(), std::memory_order_relaxed);
-    m_atomicCanJitter.store(upscalerOn && m_enableJitter && m_sceneDepthW > 0, std::memory_order_relaxed);
     m_atomicNeedPass526.store(
         upscalerOn && m_backBufferPtr != nullptr && m_sceneDepthW > 0 &&
         (m_displayW == 0 || (m_sceneDepthW <= m_displayW && m_sceneDepthH <= m_displayH)),
@@ -719,33 +807,35 @@ void P5SUpscalePipeline::OnClearDepthStencilView(
         m_sceneDepthFmt = desc.Format;
         m_saw3DDepthClearThisFrame = true;
 
-        // Advance Halton(2, 3) jitter phase cleanly for this 3D frame and arm camera ViewProj CB snapshot.
+        // Advance fallback viewport Halton(2, 3) jitter ONLY when projection-matrix jitter is unavailable.
+        // When projection-matrix jitter is active (Steam v1.03 default), OnBeginFrame already synchronized
+        // the exact Halton phase before CView::BuildPerspectiveMatrix built this frame's projection matrix.
         m_capturedCameraThis3DFrame = false;
         const bool upscalerOn = (core::ConfigManager::Get().upscalerBackend != core::UpscalerBackend::None);
-        if (m_enableJitter && m_displayW > 0 && desc.Width > 0) {
-            const float scale = std::max(1.0f, static_cast<float>(m_displayW) / static_cast<float>(desc.Width));
-            const uint32_t phaseCount = std::clamp<uint32_t>(
-                static_cast<uint32_t>(std::ceil(8.0f * scale * scale)), 8u, 32u
-            );
-            const uint32_t haltonIdx = (m_jitterIndex % phaseCount) + 1u;
-            m_jitterIndex++;
-            const float ssScaleX = (m_displayW > 0 && desc.Width > m_displayW)
-                ? (static_cast<float>(desc.Width) / static_cast<float>(m_displayW)) : 1.0f;
-            const float ssScaleY = (m_displayH > 0 && desc.Height > m_displayH)
-                ? (static_cast<float>(desc.Height) / static_cast<float>(m_displayH)) : 1.0f;
-            // Keep viewport TopLeftY strictly inside (0, +0.5) render pixels and TopLeftX inside [-0.5, +0.5):
-            // negative TopLeftY (< 0) causes P5S 2nd-pass reflective floor shaders (e.g. Sendai Jail plaza Pass #084)
-            // to fail clipPos-vs-Depth comparison and flash solid black on every negative-Y Halton phase,
-            // whereas TopLeftY in (0, +0.5) renders cleanly with zero top-row dropout and zero-mean temporal jitter.
-            m_recVpJitterX = HaltonSequence(haltonIdx, 2u) - 0.5f;
-            m_recJitterX   = m_recVpJitterX / ssScaleX;
-            m_recVpJitterY = 0.5f * HaltonSequence(haltonIdx, 3u);
-            m_recJitterY   = (m_recVpJitterY - 0.25f) / ssScaleY;
-        } else {
-            m_recJitterX = 0.0f;
-            m_recJitterY = 0.0f;
-            m_recVpJitterX = 0.0f;
-            m_recVpJitterY = 0.0f;
+        if (!m_recUsedProjJitter) {
+            if (upscalerOn && m_enableJitter && m_displayW > 0 && desc.Width > 0) {
+                const float scale = std::max(1.0f, static_cast<float>(m_displayW) / static_cast<float>(desc.Width));
+                const uint32_t phaseCount = std::clamp<uint32_t>(
+                    static_cast<uint32_t>(std::ceil(8.0f * scale * scale)), 8u, 32u
+                );
+                const uint32_t haltonIdx = (m_jitterIndex % phaseCount) + 1u;
+                m_jitterIndex++;
+                const float ssScaleX = (m_displayW > 0 && desc.Width > m_displayW)
+                    ? (static_cast<float>(desc.Width) / static_cast<float>(m_displayW)) : 1.0f;
+                const float ssScaleY = (m_displayH > 0 && desc.Height > m_displayH)
+                    ? (static_cast<float>(desc.Height) / static_cast<float>(m_displayH)) : 1.0f;
+                // Fallback viewport jitter: keep BOTH TopLeftX and TopLeftY strictly inside (0, +0.5)
+                // so negative viewport origins never trigger clipPos-vs-Depth floor dropouts.
+                m_recVpJitterX = 0.5f * HaltonSequence(haltonIdx, 2u);
+                m_recJitterX   = (m_recVpJitterX - 0.25f) / ssScaleX;
+                m_recVpJitterY = 0.5f * HaltonSequence(haltonIdx, 3u);
+                m_recJitterY   = (m_recVpJitterY - 0.25f) / ssScaleY;
+            } else {
+                m_recJitterX = 0.0f;
+                m_recJitterY = 0.0f;
+                m_recVpJitterX = 0.0f;
+                m_recVpJitterY = 0.0f;
+            }
         }
 
         // Publish lock-free atomic snapshot for OMSetRenderTargets / RSSetViewports / On3DGeometryDraw
@@ -757,7 +847,7 @@ void P5SUpscalePipeline::OnClearDepthStencilView(
         m_atomicVpJitterX.store(m_recVpJitterX, std::memory_order_relaxed);
         m_atomicVpJitterY.store(m_recVpJitterY, std::memory_order_relaxed);
         m_atomicCamSnapDst.store(m_cameraSnapBuf.Get(), std::memory_order_relaxed);
-        m_atomicCanJitter.store(upscalerOn && m_enableJitter, std::memory_order_relaxed);
+        m_atomicCanJitter.store(upscalerOn && m_enableJitter && !m_recUsedProjJitter, std::memory_order_relaxed);
         m_atomicNeedCamSnap.store(upscalerOn && m_enableCameraMv && (m_cameraSnapBuf != nullptr), std::memory_order_relaxed);
         m_atomicNeedPass526.store(
             upscalerOn && m_backBufferPtr != nullptr &&
@@ -839,10 +929,17 @@ void P5SUpscalePipeline::OnClearDepthStencilView(
         job.displayH = m_displayH;
         job.jitterX = m_recJitterX;
         job.jitterY = m_recJitterY;
-        job.vpJitterX = m_recJitterX;
-        job.vpJitterY = (m_sceneDepthH > m_displayH && m_displayH > 0)
-            ? (m_recVpJitterY * static_cast<float>(m_displayH) / static_cast<float>(m_sceneDepthH))
-            : m_recVpJitterY;
+        job.usedProjJitter = m_recUsedProjJitter;
+        job.vpJitterX = m_recUsedProjJitter
+            ? m_recJitterX
+            : ((m_sceneDepthW > m_displayW && m_displayW > 0)
+                ? (m_recVpJitterX * static_cast<float>(m_displayW) / static_cast<float>(m_sceneDepthW))
+                : m_recVpJitterX);
+        job.vpJitterY = m_recUsedProjJitter
+            ? m_recJitterY
+            : ((m_sceneDepthH > m_displayH && m_displayH > 0)
+                ? (m_recVpJitterY * static_cast<float>(m_displayH) / static_cast<float>(m_sceneDepthH))
+                : m_recVpJitterY);
         job.hasCameraSnap = m_capturedCameraThis3DFrame;
         job.outputNeedsBgraMirror = true;
 
@@ -1413,6 +1510,7 @@ bool P5SUpscalePipeline::BeginDrawIndexedIntercept(
         job.jitterY = m_recJitterY;
         job.vpJitterX = m_recVpJitterX;
         job.vpJitterY = m_recVpJitterY;
+        job.usedProjJitter = m_recUsedProjJitter;
         job.hasCameraSnap = m_capturedCameraThis3DFrame;
         if (m_consecutiveErrors >= 3) {
             srv0->Release();
@@ -1573,6 +1671,7 @@ bool P5SUpscalePipeline::TryInterceptCopyResource(
         job.jitterY = m_recJitterY;
         job.vpJitterX = m_recVpJitterX;
         job.vpJitterY = m_recVpJitterY;
+        job.usedProjJitter = m_recUsedProjJitter;
         job.hasCameraSnap = m_capturedCameraThis3DFrame;
         if (m_consecutiveErrors >= 3) {
             return false;
@@ -1785,16 +1884,26 @@ bool P5SUpscalePipeline::ExecuteUpscaleJob(ID3D11DeviceContext* immCtx, const Pe
         immCtx->CSSetUnorderedAccessViews(0, 1, &nullRUav, nullptr);
     }
 
-    // 2. Update PrepParams CB (vpJitterX, vpJitterY, enableMv, 0) & run Prep Compute Shader
+    // 2. Update PrepParams CB (currJitter, prevJitter, enableMv, projJitterMode) & run Prep Compute Shader
+    const float currMvJitterX = m_enableJitter ? (job.usedProjJitter ? job.jitterX : job.vpJitterX) : 0.0f;
+    const float currMvJitterY = m_enableJitter ? (job.usedProjJitter ? job.jitterY : job.vpJitterY) : 0.0f;
     struct PrepParamsData {
-        float jitterX;
-        float jitterY;
+        float currJitterX;
+        float currJitterY;
+        float prevJitterX;
+        float prevJitterY;
         uint32_t enableMv;
-        uint32_t pad;
+        uint32_t projJitterMode;
+        uint32_t pad0;
+        uint32_t pad1;
     } prepParams{
-        m_enableJitter ? job.vpJitterX : 0.0f,
-        m_enableJitter ? job.vpJitterY : 0.0f,
+        currMvJitterX,
+        currMvJitterY,
+        m_prevMvJitterX,
+        m_prevMvJitterY,
         useCameraMv ? 1u : 0u,
+        job.usedProjJitter ? 1u : 0u,
+        0u,
         0u
     };
     if (m_prepParamsCb) {
@@ -1810,9 +1919,11 @@ bool P5SUpscalePipeline::ExecuteUpscaleJob(ID3D11DeviceContext* immCtx, const Pe
     immCtx->CSSetUnorderedAccessViews(0, 3, outUavs, nullptr);
     immCtx->Dispatch((job.renderW + 15) / 16, (job.renderH + 15) / 16, 1);
 
-    // Save current frame's Camera ViewProj snapshot as next frame's prevViewProj
+    // Save current frame's Camera ViewProj snapshot & its jitter as next frame's prevViewProj
     if (job.hasCameraSnap && m_cameraSnapBuf && m_prevCameraSnapBuf) {
         immCtx->CopyResource(m_prevCameraSnapBuf.Get(), m_cameraSnapBuf.Get());
+        m_prevMvJitterX = currMvJitterX;
+        m_prevMvJitterY = currMvJitterY;
         m_hasPrevCameraSnap = true;
     }
 

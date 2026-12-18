@@ -124,6 +124,7 @@ private:
         float jitterY = 0.0f;
         float vpJitterX = 0.0f;
         float vpJitterY = 0.0f;
+        bool usedProjJitter = false;
         bool hasCameraSnap = false;
         bool outputNeedsBgraMirror = false;
     };
@@ -203,11 +204,15 @@ private:
     bool m_hasPrevCameraSnap = false;
     bool m_capturedCameraThis3DFrame = false;
     bool m_cameraMvActiveThisFrame = false;
+    bool m_recUsedProjJitter = false;
+    core::UpscalerBackend m_lastBackend = core::UpscalerBackend::None;
     uint32_t m_jitterIndex = 0;
     float m_recJitterX = 0.0f;
     float m_recJitterY = 0.0f;
     float m_recVpJitterX = 0.0f;
     float m_recVpJitterY = 0.0f;
+    float m_prevMvJitterX = 0.0f;
+    float m_prevMvJitterY = 0.0f;
     float m_lastJitterX = 0.0f;
     float m_lastJitterY = 0.0f;
     uint32_t m_consecutiveErrors = 0;

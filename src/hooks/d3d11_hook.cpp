@@ -741,6 +741,36 @@ void D3D11Hook::HandleFrameStart(IDXGISwapChain* swapChain, const char* sourceNa
         FpsUnlocker::Get().EnsureHighFpsEngineReady();
         P5SRenderScaleController::Get().SetFullResMenu3DEnabled(cfg.fullResMenu3D);
         P5SRenderScaleController::Get().SetForceDisableAaAndMotionBlur(cfg.forceDisableAaAndMotionBlur);
+        m_startupScaleSyncStartMs = GetTickCount64();
+        m_startupScaleSyncCount = 0;
+    }
+
+    // Startup auto-sync of saved QualityPreset -> P5S native RenderScale (+0x2276DB0 / g_RenderConfig):
+    // Runs at frame 90 and re-checks briefly during the first 25s in case P5S reloads stale 0.7x from SYSTEM.BIN on title screen.
+    if (cfg.autoSyncRenderScale && m_startupScaleSyncStartMs != 0 && m_startupScaleSyncCount < 4 &&
+        (m_presentFrames == 90 || (m_presentFrames > 90 && (m_presentFrames % 30) == 0))) {
+        const uint64_t elapsedMs = GetTickCount64() - m_startupScaleSyncStartMs;
+        if (elapsedMs < 25000ULL) {
+            auto& rsCtrl = P5SRenderScaleController::Get();
+            const auto rsState = rsCtrl.ReadLiveState();
+            if (rsState.supported) {
+                const uint32_t desiredTenths = P5SRenderScaleController::TenthsForQualityPreset(
+                    cfg.upscalerQuality, m_gpuInfo.backBufferWidth, m_gpuInfo.backBufferHeight);
+                const float desiredFloat = static_cast<float>(desiredTenths) / 10.0f;
+                const bool tenthsMismatch = (rsState.savedTenths != desiredTenths);
+                const bool activeMismatch = (rsState.activeScaleX > 0.1f && std::fabs(rsState.activeScaleX - desiredFloat) > 0.02f);
+                if (tenthsMismatch || activeMismatch) {
+                    core::LogInfo(
+                        "[RenderScale] Startup auto-sync applying saved preset %.1fx (game had saved=%u, activeX=%.2f).",
+                        desiredFloat, rsState.savedTenths, rsState.activeScaleX);
+                    if (rsCtrl.ApplyHotSwitch(desiredTenths, true)) {
+                        m_startupScaleSyncCount++;
+                    }
+                }
+            }
+        } else {
+            m_startupScaleSyncStartMs = 0;
+        }
     }
 
     if (!m_autoDiagDone && m_presentFrames == 180) {

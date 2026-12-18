@@ -127,7 +127,7 @@ struct Config {
 
     // [Upscaler]
     UpscalerBackend upscalerBackend = UpscalerBackend::None;
-    UpscalerQuality upscalerQuality = UpscalerQuality::Quality;
+    UpscalerQuality upscalerQuality = UpscalerQuality::NativeAA;
     DlssModelPreset dlssPreset = DlssModelPreset::Auto;
     float upscalerSharpness = 0.25f;
     bool enableDx12Interop = true;
