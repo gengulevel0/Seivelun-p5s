@@ -99,7 +99,7 @@ if (Test-Path $rulesNinja) {
     }
 }
 
-Write-Host "[Seivelun] Building Seivelun.asi, dinput8.dll, and P5S-Persona-Editor.dll ($Config)..." -ForegroundColor Cyan
+Write-Host "[Seivelun] Building Seivelun.asi, xinput1_3.dll, and P5S-Persona-Editor.dll ($Config)..." -ForegroundColor Cyan
 & $cmakePath --build $BuildDir --parallel
 if ($LASTEXITCODE -ne 0) {
     Write-Error "CMake build failed with exit code $LASTEXITCODE"
@@ -107,7 +107,7 @@ if ($LASTEXITCODE -ne 0) {
 }
 
 $outAsi = Join-Path $BuildDir "Seivelun.asi"
-$outDll = Join-Path $BuildDir "dinput8.dll"
+$outDll = Join-Path $BuildDir "xinput1_3.dll"
 $outPlugin = Join-Path $BuildDir "P5S-Persona-Editor.dll"
 if ((Test-Path $outAsi) -and (Test-Path $outDll)) {
     Write-Host "[Seivelun] Build succeeded!" -ForegroundColor Green

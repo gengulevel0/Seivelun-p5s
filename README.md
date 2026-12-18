@@ -1,6 +1,8 @@
-# Seivelun Framework (`Seivelun-p5s`) v1.4.0
+# Seivelun Framework (`Seivelun-p5s`) v1.4.1
 
 面向 **《女神异闻录5 乱战：魅影攻手》（Persona 5 Strikers / Steam v1.03 x64）** 的模块化 C++20 图形、性能与原生插件框架。
+
+> **⚠️ 从 `v1.4.0` 及更早版本升级必看**：`v1.4.1` 已将主入口 DLL 从 `dinput8.dll` 切换为 `xinput1_3.dll`，升级前请务必**先删除游戏根目录下的旧版 `dinput8.dll`**，再解压新版文件！（框架已内置旧版残留检测与进程互斥保护，误留时会自动弹窗提醒并防止崩溃。）
 
 - **作者**：更古Level0
 - **Bilibili**：https://space.bilibili.com/409561082
@@ -12,7 +14,7 @@
 ## 核心模块分支
 
 ### 1. 帧率与性能 (`Framerate & Pacing`)
-- **无倍速定频高帧率引擎**：
+- **无倍速定频高帧率引擎**（*`v1.4.1` 彻底根治 120 / 180 / 240 FPS 高帧率下人格面具技能与多特效叠加时的动画减速问题*）：
   - **推荐零丢特效档位**：`60 / 90 / 120 / 180 / 240 FPS`
   - **【实验】非 30 倍数刷新率档位**：`72 / 144 / 150 / 165 FPS`（采用精确整除步长 `396000`）
 - **双线程同频直线锁帧器**：模拟线程与渲染线程共享微秒级 QPC 晶振周期，输出极稳 `1% Low` 直线帧时间。
@@ -56,11 +58,11 @@
 
 ## 极简安装指南（仅 1 个 DLL + 1 个文件夹）
 
-将压缩包解压至 Steam P5S 游戏根目录（与 `game.exe` 同级）：
+将压缩包解压至 Steam P5S 游戏根目录（与 `game.exe` 同级）。发布包**仅包含 `xinput1_3.dll` 与 `Seivelun\` 文件夹**（无多余文档文件，不会与游戏原版 `license\` 目录或常见 `dinput8.dll` MOD 产生文件名冲突）：
 
 ```text
 <P5S 游戏根目录>\
-├── dinput8.dll                        ← Seivelun 主框架（无需 ASI Loader 或 P5StrikersFix）
+├── xinput1_3.dll                      ← Seivelun 主框架（避让 dinput8.dll，无需 ASI Loader）
 └── Seivelun\                          ← 运行时依赖与自动生成的配置/日志目录
     ├── amd_fidelityfx_loader_dx12.dll ← FSR 4（按需保留）
     ├── amd_fidelityfx_upscaler_dx12.dll
@@ -76,6 +78,12 @@
     ├── Seivelun.ini                   ← 首次启动自动生成
     └── Seivelun.log                   ← 首次启动自动生成
 ```
+
+### 从旧版（`dinput8.dll`）升级与其他 MOD 共存
+
+- **从旧版升级必读**：若此前安装过旧版 Seivelun，请先**删除游戏根目录下的旧版 `dinput8.dll`**，再解压新版 `xinput1_3.dll`（框架已内置旧版残留检测与进程互斥保护，误留时会自动弹窗提醒并阻止双开崩溃）。
+- **与 `dinput8.dll` 类第三方 MOD 共存**：Seivelun 已切换至 `xinput1_3.dll` 代理入口，与使用 `dinput8.dll` 的第三方 MOD / ASI Loader 不存在文件名覆盖冲突（注意：若其他 MOD 同样深度接管 DXGI / D3D11 渲染管线或超分界面，例如 ReShade / 其他超分插件，仍可能因渲染层 Hook 竞争产生冲突）。
+- **与其他 `xinput1_3.dll` 手柄类插件共存**：如需同时使用自定义 `xinput1_3.dll`（如 x360ce），将其重命名为 `xinput1_3_chain.dll` 放在游戏根目录或 `Seivelun\` 下即可自动链式加载。
 
 ---
 
@@ -111,7 +119,7 @@
 .\scripts\build.ps1 -Config Release -Clean
 ```
 
-编译产物位于 `build\ninja-release\`：`dinput8.dll`、`Seivelun.asi` 与 `P5S-Persona-Editor.dll`。
+编译产物位于 `build\ninja-release\`：`xinput1_3.dll`、`Seivelun.asi` 与 `P5S-Persona-Editor.dll`。
 
 ---
 

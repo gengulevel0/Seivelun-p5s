@@ -21,6 +21,7 @@ struct HighFpsEngineStatus {
     size_t verifiedGaugeSites = 0;
     size_t verifiedCameraSites = 0;
     size_t verifiedVfxWindowSites = 0;
+    size_t verifiedAnimTimingSites = 0;
     size_t totalPatches = 0;
     float liveStep = 1.0f;
     float liveSimFps = 60.0f;
@@ -75,12 +76,19 @@ private:
         std::vector<uint8_t> replacement;
     };
 
-    // Code cave layout offsets (relative to base + 0x96000)
+    // Code cave layout offsets (relative to base + 0x96000, size 0x400)
     uintptr_t CaveStep() const { return m_caveStart + 0x000; }
+    uintptr_t CaveFloat05() const { return m_caveStart + 0x004; }
     uintptr_t CaveFrameCount() const { return m_caveStart + 0x008; }
     uintptr_t CaveThunk(int reg) const { return m_caveStart + 0x010 + static_cast<uintptr_t>(reg) * 0x10; }
+    uintptr_t CaveFloat15() const { return m_caveStart + 0x0B0; }
+    uintptr_t CaveTargetFpsInt() const { return m_caveStart + 0x0B4; }
     uintptr_t CavePacerFps() const { return m_caveStart + 0x0B8; }
-    uintptr_t CaveSetFrameRate() const { return m_caveStart + 0x100; }
+    uintptr_t CaveTargetFpsFloat() const { return m_caveStart + 0x0BC; }
+    uintptr_t CaveClothSteps() const { return m_caveStart + 0x0C0; }     // 64 bytes (+0x0C0..+0x0FF)
+    uintptr_t CaveSetFrameRate() const { return m_caveStart + 0x100; }   // 64 bytes (+0x100..+0x13F)
+    uintptr_t CaveActorTimer0() const { return m_caveStart + 0x140; }    // 64 bytes (+0x140..+0x17F)
+    uintptr_t CaveActorTimer1() const { return m_caveStart + 0x180; }    // 64 bytes (+0x180..+0x1BF)
     uintptr_t CaveReturnOne() const { return m_caveStart + 0x1E0; }
     uintptr_t CaveBlink() const { return m_caveStart + 0x200; }
     uintptr_t CaveUiStep() const { return m_caveStart + 0x210; }
@@ -88,7 +96,8 @@ private:
     uintptr_t CaveShortMotionMax() const { return m_caveStart + 0x234; }
     uintptr_t CaveFloatZero() const { return m_caveStart + 0x238; }
     uintptr_t CaveFpsRatio() const { return m_caveStart + 0x23C; }
-    uintptr_t CaveShortMotion() const { return m_caveStart + 0x380; } // 128 bytes (+0x380..+0x3FF)
+    uintptr_t CaveVfxPropSpeed() const { return m_caveStart + 0x240; }   // 32 bytes (+0x240..+0x25F)
+    uintptr_t CaveShortMotion() const { return m_caveStart + 0x380; }    // 128 bytes (+0x380..+0x3FF)
     uintptr_t CaveGauge() const { return m_caveStart + 0x2A0; }
     uintptr_t CaveLockOn() const { return m_caveStart + 0x2C0; }
     uintptr_t CaveVantagePitch() const { return m_caveStart + 0x2E0; }
@@ -102,7 +111,7 @@ private:
     uintptr_t CaveUpdateDtRelay() const { return m_caveStart + 0x370; }
 
     bool WriteInitialCodeCave(int seedFps);
-    void BuildSetFrameRateStub(int seedFps, std::vector<uint8_t>& outStub) const;
+    void BuildSetFrameRateStub(std::vector<uint8_t>& outStub) const;
     bool BuildPatches();
 
     uintptr_t m_base = 0;
@@ -137,6 +146,7 @@ private:
     bool m_simThreadBoosted = false;
     int64_t m_prevSimQpc = 0;
     bool m_hasPrevSimQpc = false;
+    bool m_adaptiveSpeedActive = false;
     double m_emaSimDt = 1.0 / 120.0;
     uint32_t m_tickAcc = 0;
 

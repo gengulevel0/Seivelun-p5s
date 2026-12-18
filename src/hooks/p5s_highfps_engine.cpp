@@ -60,6 +60,22 @@ constexpr uintptr_t kRvaAimTurnRateTarget    = 0x66DE7;
 // Replacing both cvtsi2ss sites with a 1.02f multiplier guarantees 100% keyframe hit with 0% double-fire.
 constexpr uintptr_t kRvaVfxWindowNormal      = 0x2054AF; // cvtsi2ss xmm1, rax (MUST preserve EFLAGS from 0x2054A2!)
 constexpr uintptr_t kRvaVfxWindowLoop        = 0x2054E5; // cvtsi2ss xmm0, rax
+// >120 FPS animation/physics/timer freeze fixes (non-accumulated floor(dt*60 + 0.5) -> 0 at 144/150/165/180/240 FPS!):
+// 1. Cloth/hair/spring-bone substep count (Func_DF1C60 +0xDF1D47: call floorf on dt_sec*60 + 0.5)
+constexpr uintptr_t kRvaClothFloorfCall      = 0xDF1D47;
+constexpr uintptr_t kRvaFloorfThunk          = 0x35B93;
+// 2. Per-actor byte timers & timed status bit-flags (+0x1633BA & +0x11A552: cvttss2si r11, xmm0/xmm1 on step + 0.5)
+constexpr uintptr_t kRvaActorTimer0          = 0x1633BA;
+constexpr uintptr_t kRvaActorTimer1          = 0x11A552;
+// 3. Exponential decay/damping helper (Func_F2330 +0x0F237E: rounds dt_sec*60+0.5 to int before powf -> powf(d,0)=1.0!)
+constexpr uintptr_t kRvaExpDecayRound        = 0x0F237E;
+// 4. Detached/child Katana VFX speed-scale double-scaling fix (+0x205B1A):
+//    The motion bridge copies [CActModuleMotion+0x3C] (= CaveStep * animSpeed) directly into Katana
+//    property 0x96058F5A, which child EffectNode updater 0x140E23E20 (+0xE24256) multiplies by
+//    (dt_sec * 60.0f) — scaling Persona skill / combo sub-effects by (60/fps)^2 (0.5x at 120 FPS,
+//    0.33x at 180 FPS, 0.25x at 240 FPS!). Multiplying [rax+3Ch] by CaveFpsRatio (= fps/60)
+//    restores exact 1.0x real-time animSpeed (preserving slow-mo & pause) across all framerates.
+constexpr uintptr_t kRvaVfxPropSpeed         = 0x205B1A;
 constexpr uint32_t  kTickFixedDenominator    = 396000u;  // exact integer divisor for 60/72/90/120/144/150/165/180/240 FPS
 constexpr uintptr_t kRvaCodeCave             = 0x96000;
 constexpr size_t    kCodeCaveSize            = 0x400;
@@ -81,6 +97,23 @@ constexpr uint8_t kVantagePitchOrig[5]  = { 0xE8, 0x61, 0xBA, 0xB7, 0xFF };
 constexpr uint8_t kVantageYawOrig[5]    = { 0xE8, 0x60, 0xB9, 0xB1, 0xFF };
 constexpr uint8_t kAimYawOrig[5]        = { 0xE8, 0x52, 0xCA, 0xF4, 0xFF };
 constexpr uint8_t kAimTurnRateOrig[5]   = { 0xE8, 0xCA, 0x17, 0xF3, 0xFF };
+constexpr uint8_t kClothFloorfOrig[5]   = { 0xE8, 0x47, 0x3E, 0x24, 0xFF };
+constexpr uint8_t kActorTimer0Orig[5]   = { 0xF3, 0x4C, 0x0F, 0x2C, 0xD8 };
+constexpr uint8_t kActorTimer1Orig[5]   = { 0xF3, 0x4C, 0x0F, 0x2C, 0xD9 };
+constexpr uint8_t kVfxPropSpeedOrig[5]    = { 0xF3, 0x0F, 0x10, 0x70, 0x3C }; // movss xmm6, dword ptr [rax+3Ch]
+constexpr uint8_t kExpDecayOrig[24]     = {
+    0xF3, 0x0F, 0x58, 0x05, 0xB6, 0x36, 0x80, 0x01, // addss xmm0, [0.5f]
+    0xF3, 0x0F, 0x2C, 0xC0,                         // cvttss2si eax, xmm0
+    0xF3, 0x0F, 0x10, 0x41, 0x14,                   // movss xmm0, [rcx+14h]
+    0x66, 0x0F, 0x6E, 0xC8,                         // movd xmm1, eax
+    0x0F, 0x5B, 0xC9                                // cvtdq2ps xmm1, xmm1
+};
+constexpr uint8_t kExpDecayRepl[24]     = {
+    0x0F, 0x28, 0xC8,                               // movaps xmm1, xmm0      (continuous dt_sec * 60.0f)
+    0xF3, 0x0F, 0x10, 0x41, 0x14,                   // movss xmm0, [rcx+14h]  (decay base)
+    0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, // 8-byte canonical NOP
+    0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00  // 8-byte canonical NOP
+};
 
 constexpr int kThunkRegisters[] = { 0, 1, 2, 3, 6, 7, 8, 9 };
 
@@ -104,7 +137,9 @@ constexpr uintptr_t kStepReg0[] = {
     // [r13+610h] already accumulates CaveStep at +0x14C66B; dividing [r13+3Ch] (CaveStep*animSpeed)
     // by (CaveStep*g_TimeScale) preserves exact 1.0x animSpeed for CActModuleStatus::AddChargeLevel
     // (previously fixed to 1.0f via kFixedOneSites, causing Ryuji's 3-stage Y charge to run 2x/4x too slow!)
-    0x14C735, 0x14C758
+    0x14C735, 0x14C758,
+    // Verified delta-frame helpers, motion/camera step & UI countdown/scroll sites (eliminates 60Hz stutter)
+    0x11CBEE, 0x11CC1E, 0x2E8CD4, 0x6F0064, 0x806F28
 };
 constexpr uintptr_t kStepReg1[] = {
     // Note: 0x2054AF intentionally moved to kRvaVfxWindowNormal (CaveVfxWindow1 = 1.02f) to fix double-scaling VFX drops!
@@ -114,7 +149,9 @@ constexpr uintptr_t kStepReg1[] = {
     // Additional verified slot 0/6 sub-actor weapon tracks & combat/meter float timers
     0x14F6BB, 0x152481, 0x15992D, 0x143B26, 0x143B9D, 0x14F037, 0x1FA074, 0x46E794, 0x46E7F9,
     // Verified actor vertical displacement, XZ position lerp & countdown float steps (fixes 60Hz stutter)
-    0x137EBA, 0x16E29D, 0x18BD3D, 0x1B103C, 0x4ED34A
+    0x137EBA, 0x16E29D, 0x18BD3D, 0x1B103C, 0x4ED34A,
+    // Verified float timer advance (+0x43CB0E -> 0x51235)
+    0x43CB0E
 };
 constexpr uintptr_t kStepReg2[] = {
     0x1599B1, 0x47F254, 0x506DE4, 0x506E5C, 0x1517E6, 0x14746A,
@@ -130,7 +167,7 @@ constexpr uintptr_t kStepReg6[] = {
     // Verified actor velocity/timer float step
     0x17842D
 };
-constexpr uintptr_t kStepReg7[] = { 0x3F89FE, 0x444ECF };
+constexpr uintptr_t kStepReg7[] = { 0x3F89FE, 0x444ECF, 0x6EB1EB };
 constexpr uintptr_t kStepReg8[] = { 0x5C3AFD, 0x4F5BDA };
 constexpr uintptr_t kStepReg9[] = { 0x5C3ADF };
 
@@ -158,8 +195,8 @@ constexpr uintptr_t kFixedOneSites[] = {
     // Note: 0x14C72B & 0x14C74E intentionally removed (paired cvtsi2ss +0x14C735/+0x14C758 moved to kStepReg0
     // so MotNode cmd 0xA6 charge-stage accumulation computes [r13+3Ch]/(CaveStep*g_TimeScale) = 1.0x animSpeed!)
     0x1B0405, 0x1FB8AE, 0x3C2025,
-    // UI animation speed setup
-    0x6B8C2E, 0x7719D3, 0x771E43,
+    // UI animation speed setup & timer duration init (+0x80CF74)
+    0x6B8C2E, 0x7719D3, 0x771E43, 0x80CF74,
     // Morgana van summon curve loop
     0x147CF6,
     // Enemy spawning / attack particles & VFX timeline trigger window
@@ -375,11 +412,12 @@ bool P5SHighFpsEngine::Initialize(int initialTargetFps) {
     m_status.initialized = true;
     m_status.statusMessage = "Steam v1.03 Sim-Synced High-FPS Engine Ready.";
     core::LogInfo(
-        "[HighFpsEngine] Initialized! SimHook=+0x4C3640 (CodeCave Direct) | Step sites: %zu/%zu | FixedOne: %zu/%zu | Gauges: %zu/10 | Camera: %zu/4 | VfxWin: %zu/2 | Total patches: %zu",
+        "[HighFpsEngine] Initialized! SimHook=+0x4C3640 (CodeCave Direct) | Step sites: %zu/%zu | FixedOne: %zu/%zu | Gauges: %zu/10 | Camera: %zu/4 | VfxWin: %zu/2 | AnimTiming: %zu/4 | Total patches: %zu",
         m_status.verifiedStepSites, m_status.totalStepSites,
         m_status.verifiedFixedOneSites, m_status.totalFixedOneSites,
         m_status.verifiedGaugeSites, m_status.verifiedCameraSites,
-        m_status.verifiedVfxWindowSites, m_status.totalPatches
+        m_status.verifiedVfxWindowSites, m_status.verifiedAnimTimingSites,
+        m_status.totalPatches
     );
     return true;
 }
@@ -487,11 +525,110 @@ bool P5SHighFpsEngine::WriteInitialCodeCave(int seedFps) {
 
     // 6. Constants
     const int32_t constOne = 1;
+    const float float05 = 0.5f;
+    const float float15 = 1.5f;
     const float shortMax = 2.0f;
     const float floatZero = 0.0f;
+    std::memcpy(reinterpret_cast<void*>(CaveFloat05()), &float05, 4);
+    std::memcpy(reinterpret_cast<void*>(CaveFloat15()), &float15, 4);
     std::memcpy(reinterpret_cast<void*>(CaveConstOne()), &constOne, 4);
     std::memcpy(reinterpret_cast<void*>(CaveShortMotionMax()), &shortMax, 4);
     std::memcpy(reinterpret_cast<void*>(CaveFloatZero()), &floatZero, 4);
+
+    // 6b. Cloth / hair / spring-bone 60Hz substep stub (at +0x0C0, max 64 bytes):
+    //     Replaces `call floorf` at +0xDF1D47 where xmm0 = dt_sec*60.0f + 0.5f.
+    //     For 0 < dt_sec*60 < 1.0 (every high-FPS preset >60 FPS), returns exact 60Hz float(g_Divisor)
+    //     so cloth never freezes at >120 FPS and never runs 2x fast at 120 FPS.
+    {
+        const uintptr_t a = CaveClothSteps();
+        std::vector<uint8_t> s;
+        auto emitRel8 = [&](uint8_t opcode) -> size_t {
+            s.push_back(opcode);
+            const size_t pos = s.size();
+            s.push_back(0x00);
+            return pos;
+        };
+        auto patchRel8 = [&](size_t pos, size_t target) {
+            const intptr_t disp = static_cast<intptr_t>(target) - static_cast<intptr_t>(pos + 1);
+            s[pos] = static_cast<uint8_t>(static_cast<int8_t>(disp));
+        };
+
+        // comiss xmm0, [CaveFloat05] ; jbe ret_zero
+        s.insert(s.end(), { 0x0F, 0x2F, 0x05 });
+        AppendRel32(s, a + s.size() + 4, CaveFloat05());
+        const size_t jRetZero = emitRel8(0x76);
+
+        // comiss xmm0, [CaveFloat15] ; jae orig_floorf
+        s.insert(s.end(), { 0x0F, 0x2F, 0x05 });
+        AppendRel32(s, a + s.size() + 4, CaveFloat15());
+        const size_t jOrigFloor = emitRel8(0x73);
+
+        // mov eax, [g_Divisor] ; xorps xmm0, xmm0 ; cvtsi2ss xmm0, eax ; ret
+        s.insert(s.end(), { 0x8B, 0x05 });
+        AppendRel32(s, a + s.size() + 4, m_base + kRvaDivisor);
+        s.insert(s.end(), { 0x0F, 0x57, 0xC0, 0xF3, 0x0F, 0x2A, 0xC0, 0xC3 });
+
+        // ret_zero: xorps xmm0, xmm0 ; ret
+        const size_t offRetZero = s.size();
+        s.insert(s.end(), { 0x0F, 0x57, 0xC0, 0xC3 });
+
+        // orig_floorf: jmp floorf (+0x35B93)
+        const size_t offOrigFloor = s.size();
+        s.push_back(0xE9);
+        AppendRel32(s, a + s.size() + 4, m_base + kRvaFloorfThunk);
+
+        patchRel8(jRetZero, offRetZero);
+        patchRel8(jOrigFloor, offOrigFloor);
+        writeCave(a, s);
+    }
+
+    // 6c. Per-actor byte timers & timed bit-flag stubs (at +0x140 & +0x180, max 64 bytes each):
+    //     Replace `cvttss2si r11, xmm0/xmm1` at +0x1633BA & +0x11A552 where xmmN = step + 0.5f.
+    //     Preserves all caller registers except r11; emits exact 60Hz g_Divisor for 0 < step < 1.0.
+    auto writeActorTimerStub = [&](uintptr_t a, int xmmReg) {
+        std::vector<uint8_t> s;
+        auto emitRel8 = [&](uint8_t opcode) -> size_t {
+            s.push_back(opcode);
+            const size_t pos = s.size();
+            s.push_back(0x00);
+            return pos;
+        };
+        auto patchRel8 = [&](size_t pos, size_t target) {
+            const intptr_t disp = static_cast<intptr_t>(target) - static_cast<intptr_t>(pos + 1);
+            s[pos] = static_cast<uint8_t>(static_cast<int8_t>(disp));
+        };
+        const uint8_t comissModRm = (xmmReg == 0) ? 0x05 : 0x0D;
+        const uint8_t cvtModRm    = (xmmReg == 0) ? 0xD8 : 0xD9;
+
+        // comiss xmmN, [CaveFloat05] ; jbe ret_zero
+        s.insert(s.end(), { 0x0F, 0x2F, comissModRm });
+        AppendRel32(s, a + s.size() + 4, CaveFloat05());
+        const size_t jRetZero = emitRel8(0x76);
+
+        // comiss xmmN, [CaveFloat15] ; jae do_orig
+        s.insert(s.end(), { 0x0F, 0x2F, comissModRm });
+        AppendRel32(s, a + s.size() + 4, CaveFloat15());
+        const size_t jDoOrig = emitRel8(0x73);
+
+        // mov r11d, [g_Divisor] ; ret
+        s.insert(s.end(), { 0x44, 0x8B, 0x1D });
+        AppendRel32(s, a + s.size() + 4, m_base + kRvaDivisor);
+        s.push_back(0xC3);
+
+        // ret_zero: xor r11d, r11d ; ret
+        const size_t offRetZero = s.size();
+        s.insert(s.end(), { 0x45, 0x31, 0xDB, 0xC3 });
+
+        // do_orig: cvttss2si r11, xmmN ; ret
+        const size_t offDoOrig = s.size();
+        s.insert(s.end(), { 0xF3, 0x4C, 0x0F, 0x2C, cvtModRm, 0xC3 });
+
+        patchRel8(jRetZero, offRetZero);
+        patchRel8(jDoOrig, offDoOrig);
+        writeCave(a, s);
+    };
+    writeActorTimerStub(CaveActorTimer0(), 0);
+    writeActorTimerStub(CaveActorTimer1(), 1);
 
     // 7. Short motion & Baton-Touch-only comic spark snapping stub (at +0x380, max 128 bytes):
     //    - ALWAYS snaps 0 < length <= 2.0f (e.g. 2-frame Persona showcase loop pose).
@@ -596,6 +733,16 @@ bool P5SHighFpsEngine::WriteInitialCodeCave(int seedFps) {
         writeCave(CaveGauge(), s);
     }
 
+    // 8b. Detached/child Katana VFX speed-scale fix (+0x205B1A -> prop 0x96058F5A):
+    //     movss xmm6, dword ptr [rax+3Ch] ; mulss xmm6, [rip + CaveFpsRatio] ; ret
+    {
+        const uintptr_t a = CaveVfxPropSpeed();
+        std::vector<uint8_t> s = { 0xF3, 0x0F, 0x10, 0x70, 0x3C, 0xF3, 0x0F, 0x59, 0x35 };
+        AppendRel32(s, a + s.size() + 4, CaveFpsRatio());
+        s.push_back(0xC3);
+        writeCave(a, s);
+    }
+
     // 9. Lock-on camera dead zone stub: mulss xmm2, xmm12 ; mulss xmm2, [step] ; ret
     {
         std::vector<uint8_t> s = { 0xF3, 0x41, 0x0F, 0x59, 0xD4, 0xF3, 0x0F, 0x59, 0x15 };
@@ -687,15 +834,19 @@ bool P5SHighFpsEngine::WriteInitialCodeCave(int seedFps) {
         writeCave(aRelay, sRelay);
     }
 
-    // 10. Seed step/ratio, native pacer ceiling & SetFrameRate interception stub
+    // 10. Seed step/ratio, live target FPS slots, native pacer ceiling & SetFrameRate interception stub
     const float step = 60.0f / static_cast<float>(seedFps);
     const float ratio = static_cast<float>(seedFps) / 60.0f;
+    const int32_t targetInt = seedFps;
+    const float targetFloat = static_cast<float>(seedFps);
     const int32_t pacerFps = m_cfgExternalPacer.load(std::memory_order_relaxed) ? 1000 : seedFps;
     std::vector<uint8_t> sfrStub;
-    BuildSetFrameRateStub(seedFps, sfrStub);
+    BuildSetFrameRateStub(sfrStub);
 
     std::memcpy(reinterpret_cast<void*>(CaveStep()), &step, 4);
     std::memcpy(reinterpret_cast<void*>(CaveFpsRatio()), &ratio, 4);
+    std::memcpy(reinterpret_cast<void*>(CaveTargetFpsInt()), &targetInt, 4);
+    std::memcpy(reinterpret_cast<void*>(CaveTargetFpsFloat()), &targetFloat, 4);
     std::memcpy(reinterpret_cast<void*>(CavePacerFps()), &pacerFps, 4);
     writeCave(CaveSetFrameRate(), sfrStub);
 
@@ -704,23 +855,31 @@ bool P5SHighFpsEngine::WriteInitialCodeCave(int seedFps) {
     return true;
 }
 
-void P5SHighFpsEngine::BuildSetFrameRateStub(int seedFps, std::vector<uint8_t>& outStub) const {
-    // SetFrameRate replacement: keep engine from resetting cap back to 60/30 during transitions;
-    // the next App::UpdateFrameDeltaTime tick immediately updates globals to exact live FPS.
+void P5SHighFpsEngine::BuildSetFrameRateStub(std::vector<uint8_t>& outStub) const {
+    // Dynamic SetFrameRate replacement (35 bytes at +0x100):
+    // Reads CaveTargetFpsInt & CaveTargetFpsFloat live so fast-path FPS switches (e.g. 120 -> 180/240)
+    // immediately stay synchronized across every scene/battle/cutscene transition without code rewrites!
     outStub.clear();
-    auto appendMovImm = [&](uintptr_t rva, int32_t imm) {
-        const uintptr_t nextIp = CaveSetFrameRate() + outStub.size() + 10;
-        outStub.push_back(0xC7);
-        outStub.push_back(0x05);
-        AppendRel32(outStub, nextIp, m_base + rva);
-        AppendInt32(outStub, imm);
-    };
-    const float fTarget = static_cast<float>(seedFps);
-    int32_t fBits = 0;
-    std::memcpy(&fBits, &fTarget, 4);
-    appendMovImm(kRvaDivisor, 1);
-    appendMovImm(kRvaFpsInt, seedFps);
-    appendMovImm(kRvaFpsFloat, fBits);
+    const uintptr_t a = CaveSetFrameRate();
+
+    // mov dword ptr [rip + g_Divisor], 1
+    outStub.insert(outStub.end(), { 0xC7, 0x05 });
+    AppendRel32(outStub, a + outStub.size() + 8, m_base + kRvaDivisor);
+    AppendInt32(outStub, 1);
+
+    // mov eax, dword ptr [rip + CaveTargetFpsInt] ; mov dword ptr [rip + g_FpsInt], eax
+    outStub.insert(outStub.end(), { 0x8B, 0x05 });
+    AppendRel32(outStub, a + outStub.size() + 4, CaveTargetFpsInt());
+    outStub.insert(outStub.end(), { 0x89, 0x05 });
+    AppendRel32(outStub, a + outStub.size() + 4, m_base + kRvaFpsInt);
+
+    // mov eax, dword ptr [rip + CaveTargetFpsFloat] ; mov dword ptr [rip + g_FpsFloat], eax
+    outStub.insert(outStub.end(), { 0x8B, 0x05 });
+    AppendRel32(outStub, a + outStub.size() + 4, CaveTargetFpsFloat());
+    outStub.insert(outStub.end(), { 0x89, 0x05 });
+    AppendRel32(outStub, a + outStub.size() + 4, m_base + kRvaFpsFloat);
+
+    // ret
     outStub.push_back(0xC3);
 }
 
@@ -733,6 +892,7 @@ bool P5SHighFpsEngine::BuildPatches() {
     m_status.verifiedGaugeSites = 0;
     m_status.verifiedCameraSites = 0;
     m_status.verifiedVfxWindowSites = 0;
+    m_status.verifiedAnimTimingSites = 0;
 
     // 1. Simulation step sites (cvtsi2ss xmmN, r64 -> call thunk_N)
     for (const auto& grp : kStepGroups) {
@@ -878,6 +1038,58 @@ bool P5SHighFpsEngine::BuildPatches() {
         }
     }
 
+    // 9. >120 FPS animation / secondary physics / actor timer / exponential decay fixes
+    {
+        struct FixedCallSite {
+            uintptr_t rva;
+            const uint8_t* expected;
+            uintptr_t stub;
+            const char* name;
+        };
+        const FixedCallSite animSites[] = {
+            { kRvaClothFloorfCall, kClothFloorfOrig, CaveClothSteps(),  "ClothSteps"  },
+            { kRvaActorTimer0,     kActorTimer0Orig, CaveActorTimer0(), "ActorTimer0" },
+            { kRvaActorTimer1,     kActorTimer1Orig, CaveActorTimer1(), "ActorTimer1" },
+        };
+        for (const auto& as : animSites) {
+            const uintptr_t addr = m_base + as.rva;
+            uint8_t orig[5] = {};
+            if (core::memory::SafeReadBytes(addr, orig, 5) && std::memcmp(orig, as.expected, 5) == 0) {
+                m_patches.push_back({ addr, { orig, orig + 5 }, MakeCall(addr, as.stub) });
+                m_status.verifiedAnimTimingSites++;
+            } else {
+                core::LogWarn("[HighFpsEngine] Skipped %s site +0x%llX (bytes mismatch)", as.name, static_cast<unsigned long long>(as.rva));
+            }
+        }
+
+        const uintptr_t decayAddr = m_base + kRvaExpDecayRound;
+        uint8_t decayOrig[sizeof(kExpDecayOrig)] = {};
+        if (core::memory::SafeReadBytes(decayAddr, decayOrig, sizeof(decayOrig)) &&
+            std::memcmp(decayOrig, kExpDecayOrig, sizeof(kExpDecayOrig)) == 0) {
+            m_patches.push_back({
+                decayAddr,
+                { decayOrig, decayOrig + sizeof(decayOrig) },
+                { kExpDecayRepl, kExpDecayRepl + sizeof(kExpDecayRepl) }
+            });
+            m_status.verifiedAnimTimingSites++;
+        } else {
+            core::LogWarn("[HighFpsEngine] Skipped ExpDecay site +0x%llX (bytes mismatch)", static_cast<unsigned long long>(kRvaExpDecayRound));
+        }
+    }
+
+    // 10. Detached/child Katana VFX speed-scale double-scaling fix (+0x205B1A -> prop 0x96058F5A)
+    {
+        const uintptr_t addr = m_base + kRvaVfxPropSpeed;
+        uint8_t orig[sizeof(kVfxPropSpeedOrig)] = {};
+        if (core::memory::SafeReadBytes(addr, orig, sizeof(orig)) &&
+            std::memcmp(orig, kVfxPropSpeedOrig, sizeof(kVfxPropSpeedOrig)) == 0) {
+            m_patches.push_back({ addr, { orig, orig + sizeof(orig) }, MakeCall(addr, CaveVfxPropSpeed()) });
+            core::LogInfo("[HighFpsEngine] Katana VFX speed-scale fix armed (+0x%llX -> prop 0x96058F5A)", static_cast<unsigned long long>(kRvaVfxPropSpeed));
+        } else {
+            core::LogWarn("[HighFpsEngine] Skipped Katana VFX speed-scale site +0x%llX (bytes mismatch)", static_cast<unsigned long long>(kRvaVfxPropSpeed));
+        }
+    }
+
     m_status.totalPatches = m_patches.size();
     return !m_patches.empty();
 }
@@ -888,26 +1100,20 @@ bool P5SHighFpsEngine::SetEnabled(bool enabled, int targetFps) {
     }
 
     // Clamp target FPS cleanly to supported high-FPS range (<=60 restores native 60 FPS).
-    // g_FpsInt / g_FpsFloat stay FIXED at effectiveTarget so game.exe's native frame pacer
-    // holds a rock-solid cap without ever ratcheting downward after transient dips!
     const bool turnOn = enabled && (targetFps > 60);
     const int effectiveTarget = turnOn ? std::clamp(targetFps, 61, 360) : 60;
 
-    // Pre-build retarget buffers BEFORE suspending game threads (zero allocations while suspended!)
     const float seedStep = 60.0f / static_cast<float>(effectiveTarget);
     const float seedRatio = static_cast<float>(effectiveTarget) / 60.0f;
-    std::vector<uint8_t> sfrStub;
-    if (turnOn) {
-        BuildSetFrameRateStub(effectiveTarget, sfrStub);
-    }
 
     const int32_t newDivisor = turnOn ? 1 : m_origDivisor;
     const int32_t newCapInt = turnOn ? effectiveTarget : m_origFpsInt;
     const float newCapFloat = turnOn ? static_cast<float>(effectiveTarget) : m_origFpsFloat;
     const int32_t pacerFps = (turnOn && m_cfgExternalPacer.load(std::memory_order_relaxed)) ? 1000 : effectiveTarget;
 
-    // Fast-path: if already active in high-FPS mode and merely retargeting FPS (e.g. 120 -> 144 -> 180),
+    // Fast-path: if already active in high-FPS mode and merely retargeting FPS (e.g. 120 -> 144 -> 180 -> 240),
     // update scalar cave/global values atomically WITHOUT suspending game threads (eliminates 50ms click stutter!).
+    // CaveSetFrameRate() dynamically loads CaveTargetFpsInt & CaveTargetFpsFloat, so transitions never revert to 120!
     if (m_status.active && turnOn) {
         if (m_status.activeTargetFps == effectiveTarget) {
             return true;
@@ -915,6 +1121,8 @@ bool P5SHighFpsEngine::SetEnabled(bool enabled, int targetFps) {
         m_cfgTargetFps.store(effectiveTarget, std::memory_order_release);
         WriteDataUnchecked(CaveStep(), &seedStep, 4);
         WriteDataUnchecked(CaveFpsRatio(), &seedRatio, 4);
+        WriteDataUnchecked(CaveTargetFpsInt(), &newCapInt, 4);
+        WriteDataUnchecked(CaveTargetFpsFloat(), &newCapFloat, 4);
         WriteDataUnchecked(CavePacerFps(), &pacerFps, 4);
         WriteDataUnchecked(m_base + kRvaFpsInt, &newCapInt, 4);
         WriteDataUnchecked(m_base + kRvaFpsFloat, &newCapFloat, 4);
@@ -933,9 +1141,9 @@ bool P5SHighFpsEngine::SetEnabled(bool enabled, int targetFps) {
         if (turnOn) {
             WriteDataUnchecked(CaveStep(), &seedStep, 4);
             WriteDataUnchecked(CaveFpsRatio(), &seedRatio, 4);
+            WriteDataUnchecked(CaveTargetFpsInt(), &newCapInt, 4);
+            WriteDataUnchecked(CaveTargetFpsFloat(), &newCapFloat, 4);
             WriteDataUnchecked(CavePacerFps(), &pacerFps, 4);
-            WriteDataUnchecked(CaveSetFrameRate(), sfrStub.data(), sfrStub.size());
-            FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(m_caveStart), kCodeCaveSize);
         }
 
         for (const auto& p : m_patches) {
@@ -1019,9 +1227,13 @@ void P5SHighFpsEngine::PaceSimulationTick() {
     const int64_t targetQpc = static_cast<int64_t>(std::llround(m_simNextDeadlineQpc));
     const double remainSec = static_cast<double>(targetQpc - now.QuadPart) / qpcFreqD;
 
-    // Stage 1: High-resolution waitable timer leaving a 1.8ms spin cushion
-    if (remainSec > 0.0020) {
-        const double sleepSec = remainSec - 0.0018;
+    // Stage 1: High-resolution waitable timer with frame-budget-aware spin cushion
+    // (1.04ms @ 240 FPS, 1.39ms @ 180 FPS, 1.50ms @ <=165 FPS — avoids dual-thread spin contention)
+    const double frameSec = 1.0 / static_cast<double>(targetFps);
+    const double spinCushionSec = std::clamp(frameSec * 0.25, 0.0008, 0.0015);
+    const double sleepThresholdSec = spinCushionSec + 0.0003;
+    if (remainSec > sleepThresholdSec) {
+        const double sleepSec = remainSec - spinCushionSec;
         HANDLE hTimer = static_cast<HANDLE>(m_simHiResTimer);
         if (hTimer) {
             LARGE_INTEGER dueTime{};
@@ -1089,18 +1301,37 @@ void P5SHighFpsEngine::OnSimulationTick() {
     if (m_resetIntegrator.exchange(false, std::memory_order_acq_rel)) {
         m_emaSimDt = 1.0 / static_cast<double>(targetFps);
         m_tickAcc = 0;
+        m_adaptiveSpeedActive = false;
         m_liveStep.store(static_cast<float>(baseStep), std::memory_order_relaxed);
         m_effectiveSpeed.store(1.0f, std::memory_order_relaxed);
         return;
     }
 
-    // Strict locked-FPS fixed-step cadence:
-    // Hold bit-exact CaveStep and CaveFpsRatio for the selected preset, and advance the 60 Hz
-    // integer tick accumulator deterministically on the simulation thread (never stalls on loading).
+    // Hybrid Locked / Adaptive Real-Time Speed Guard:
+    // - When simulation keeps pace with targetFps (normal locked state), hold BIT-EXACT CaveStep,
+    //   CaveFpsRatio, and integer 60Hz tick cadence (zero jitter, 100% deterministic across all 9 presets).
+    // - If a sustained CPU/GPU/refresh bottleneck drops simFps below targetFps*0.95, smoothly adapt
+    //   CaveStep / CaveFpsRatio / 60Hz tick cadence to actual simFps so slow-motion can NEVER occur!
+    const double targetFpsD = static_cast<double>(targetFps);
+    if (!m_adaptiveSpeedActive) {
+        if (simFpsD < targetFpsD * 0.95) {
+            m_adaptiveSpeedActive = true;
+        }
+    } else {
+        if (simFpsD >= targetFpsD * 0.975) {
+            m_adaptiveSpeedActive = false;
+        }
+    }
+
+    const double effectiveFpsD = m_adaptiveSpeedActive
+        ? std::clamp(simFpsD, 30.0, targetFpsD)
+        : targetFpsD;
+    const double activeStep = 60.0 / effectiveFpsD;
+
     const uint32_t stepTicks = std::clamp<uint32_t>(
-        static_cast<uint32_t>(std::lround(baseStep * static_cast<double>(kTickFixedDenominator))),
+        static_cast<uint32_t>(std::lround(activeStep * static_cast<double>(kTickFixedDenominator))),
         1u,
-        kTickFixedDenominator
+        kTickFixedDenominator * 2u
     );
     uint32_t emitDivisor = 1u;
     if (hadPrev && rawDtSec > 0.10) {
@@ -1112,17 +1343,29 @@ void P5SHighFpsEngine::OnSimulationTick() {
         m_tickAcc %= kTickFixedDenominator;
     }
 
-    // IMPORTANT: Only update CaveStep, CaveFpsRatio, and g_Divisor!
-    // NEVER overwrite g_FpsInt (+0x2284508) or g_FpsFloat (+0x228450C) here!
-    const float fStep = static_cast<float>(baseStep);
-    const float fRatio = static_cast<float>(targetFps) / 60.0f;
+    const float fStep = static_cast<float>(activeStep);
+    const float fRatio = static_cast<float>(effectiveFpsD / 60.0);
 
     *reinterpret_cast<volatile float*>(CaveStep()) = fStep;
     *reinterpret_cast<volatile float*>(CaveFpsRatio()) = fRatio;
     *reinterpret_cast<volatile int32_t*>(m_base + kRvaDivisor) = static_cast<int32_t>(emitDivisor);
 
+    // Keep g_FpsInt (+0x2284508) and g_FpsFloat (+0x228450C) strictly synchronized so
+    // GetFpsInt()/GetFpsFloat() consumers (actor step, slow-mo, timers) never drift or revert to 120.
+    // Under Native Pacer, keep them locked at targetFps so game.exe's pacer never ratchets down!
+    const bool extPacer = m_cfgExternalPacer.load(std::memory_order_relaxed);
+    const int32_t desiredCapInt = (extPacer && m_adaptiveSpeedActive)
+        ? std::clamp<int32_t>(static_cast<int32_t>(std::lround(effectiveFpsD)), 30, targetFps)
+        : static_cast<int32_t>(targetFps);
+    auto* pFpsInt = reinterpret_cast<volatile int32_t*>(m_base + kRvaFpsInt);
+    auto* pFpsFloat = reinterpret_cast<volatile float*>(m_base + kRvaFpsFloat);
+    if (*pFpsInt != desiredCapInt) {
+        *pFpsInt = desiredCapInt;
+        *pFpsFloat = static_cast<float>(desiredCapInt);
+    }
+
     m_liveStep.store(fStep, std::memory_order_relaxed);
-    m_effectiveSpeed.store(static_cast<float>((simFpsD * baseStep) / 60.0), std::memory_order_relaxed);
+    m_effectiveSpeed.store(static_cast<float>((simFpsD * activeStep) / 60.0), std::memory_order_relaxed);
 }
 
 void P5SHighFpsEngine::OnPresentWatchdog(float presentFps, float onePercentLowFps, float minMs, float maxMs) {
@@ -1158,7 +1401,7 @@ void P5SHighFpsEngine::OnPresentWatchdog(float presentFps, float onePercentLowFp
             ReadLiveGlobals(div, capInt, capFloat);
             const int tgt = m_cfgTargetFps.load(std::memory_order_relaxed);
             core::LogInfo(
-                "[HighFpsEngine] Telemetry #%u: Present=%.1f FPS (1%%Low=%.1f, %.2f..%.2f ms) | Sim=%.1f Hz | Step=%.4f | Speed=%.3fx | Pacer=%s | Target=%d",
+                "[HighFpsEngine] Telemetry #%u: Present=%.1f FPS (1%%Low=%.1f, %.2f..%.2f ms) | Sim=%.1f Hz | Step=%.4f | Speed=%.3fx | CapInt=%d (%.0f) | Pacer=%s | Target=%d",
                 m_heartbeatCount,
                 presentFps,
                 onePercentLowFps,
@@ -1167,6 +1410,8 @@ void P5SHighFpsEngine::OnPresentWatchdog(float presentFps, float onePercentLowFp
                 m_liveSimFps.load(std::memory_order_relaxed),
                 m_liveStep.load(std::memory_order_relaxed),
                 m_effectiveSpeed.load(std::memory_order_relaxed),
+                capInt,
+                capFloat,
                 m_cfgExternalPacer.load(std::memory_order_relaxed) ? "RTSS-FlatLine" : "Native",
                 tgt
             );

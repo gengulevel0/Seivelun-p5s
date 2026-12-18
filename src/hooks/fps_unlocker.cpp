@@ -422,11 +422,15 @@ void FpsUnlocker::WaitForNextFrame(int targetFps) {
 
     const int64_t targetQpc = static_cast<int64_t>(std::llround(m_nextDeadlineQpc));
 
-    // Stage 1: Sub-millisecond high-resolution WaitableTimer sleep leaving a 1.8ms safety cushion
-    // so Windows thread wakeup jitter NEVER overshoots the target deadline even during heavy combat.
+    // Stage 1: Sub-millisecond high-resolution WaitableTimer sleep with frame-budget-aware spin cushion
+    // (1.04ms @ 240 FPS, 1.39ms @ 180 FPS, 1.50ms @ <=165 FPS) so wakeup jitter never overshoots while
+    // preventing excessive busy-wait contention with the simulation thread at 180/240 FPS.
+    const double frameSec = 1.0 / static_cast<double>(targetFps);
+    const double spinCushionSec = std::clamp(frameSec * 0.25, 0.0008, 0.0015);
+    const double sleepThresholdSec = spinCushionSec + 0.0003;
     const double remainSec = static_cast<double>(targetQpc - now.QuadPart) / qpcFreqD;
-    if (remainSec > 0.0020) {
-        const double sleepSec = remainSec - 0.0018;
+    if (remainSec > sleepThresholdSec) {
+        const double sleepSec = remainSec - spinCushionSec;
         if (m_hiResTimer) {
             LARGE_INTEGER dueTime{};
             dueTime.QuadPart = -static_cast<LONGLONG>(sleepSec * 10000000.0); // relative 100ns units

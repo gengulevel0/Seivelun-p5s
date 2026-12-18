@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 cmake_policy(SET CMP0141 NEW)
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded" CACHE STRING "" FORCE)
-project(Seivelun-p5s VERSION 1.4.0 LANGUAGES C CXX)
+project(Seivelun-p5s VERSION 1.4.1 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -63,7 +63,7 @@ target_compile_definitions(imgui_dx11 PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_link_libraries(imgui_dx11 PUBLIC imgui_core)
 
 # ------------------------------------------------------------------------------
-# Shared Mod Core (used by both Seivelun.asi and standalone dinput8.dll)
+# Shared Mod Core (used by both Seivelun.asi and standalone xinput1_3.dll)
 # ------------------------------------------------------------------------------
 add_library(P5SModCore STATIC
     src/core/logger.hpp
@@ -160,16 +160,16 @@ set_target_properties(P5SModASI PROPERTIES
 target_link_libraries(P5SModASI PRIVATE P5SModCore)
 
 # ------------------------------------------------------------------------------
-# Target 2: dinput8.dll (Standalone Proxy DLL if Ultimate ASI Loader is not used)
+# Target 2: xinput1_3.dll (Standalone Proxy DLL; avoids dinput8.dll collisions)
 # ------------------------------------------------------------------------------
 add_library(P5SModProxy SHARED
     src/dllmain.cpp
-    src/proxy/dinput8_proxy.hpp
-    src/proxy/dinput8_proxy.cpp
-    src/proxy/dinput8.def
+    src/proxy/xinput1_3_proxy.hpp
+    src/proxy/xinput1_3_proxy.cpp
+    src/proxy/xinput1_3.def
 )
 set_target_properties(P5SModProxy PROPERTIES
-    OUTPUT_NAME "dinput8"
+    OUTPUT_NAME "xinput1_3"
     PREFIX ""
     SUFFIX ".dll"
 )
