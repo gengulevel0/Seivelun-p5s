@@ -1,5 +1,6 @@
 #include "hooks/fps_unlocker.hpp"
 #include "hooks/p5s_highfps_engine.hpp"
+#include "mods/texture_override.hpp"
 #include "core/config.hpp"
 #include "core/logger.hpp"
 
@@ -28,6 +29,10 @@ constexpr DWORD kCreateWaitableTimerHighRes = CREATE_WAITABLE_TIMER_HIGH_RESOLUT
 #endif
 
 using FnNtSetTimerResolution = LONG(NTAPI*)(ULONG DesiredResolution, BOOLEAN SetResolution, PULONG CurrentResolution);
+using FnAvSetMmThreadCharacteristicsW = HANDLE(WINAPI*)(LPCWSTR TaskName, LPDWORD TaskIndex);
+using FnAvSetMmThreadPriority = BOOL(WINAPI*)(HANDLE AvrtHandle, int Priority);
+using FnAvRevertMmThreadCharacteristics = BOOL(WINAPI*)(HANDLE AvrtHandle);
+constexpr int kAvrtPriorityHigh = 1; // AVRT_PRIORITY_HIGH
 
 bool SetKernelTimerResolution500Us(bool enable, ULONG* outActual = nullptr) {
     HMODULE hNt = GetModuleHandleW(L"ntdll.dll");
@@ -135,9 +140,52 @@ void FpsUnlocker::Shutdown() {
         timeEndPeriod(1);
         m_timerPeriodSet = false;
     }
+    DisableRenderThreadMmcss();
     m_appliedMaxLatency = -1;
     m_renderThreadBoosted = false;
     m_initialized = false;
+}
+
+void FpsUnlocker::EnableRenderThreadMmcss() {
+    if (m_mmcssHandle) {
+        return;
+    }
+    if (!m_avrtModule) {
+        m_avrtModule = LoadLibraryW(L"avrt.dll");
+    }
+    if (!m_avrtModule) {
+        return;
+    }
+    auto fnSetChar = reinterpret_cast<FnAvSetMmThreadCharacteristicsW>(
+        GetProcAddress(m_avrtModule, "AvSetMmThreadCharacteristicsW"));
+    auto fnSetPrio = reinterpret_cast<FnAvSetMmThreadPriority>(
+        GetProcAddress(m_avrtModule, "AvSetMmThreadPriority"));
+    if (fnSetChar) {
+        DWORD taskIndex = 0;
+        HANDLE h = fnSetChar(L"Games", &taskIndex);
+        if (h) {
+            if (fnSetPrio) {
+                fnSetPrio(h, kAvrtPriorityHigh);
+            }
+            m_mmcssHandle = h;
+            core::LogInfo("[FpsUnlocker] Render thread registered with MMCSS 'Games' (AVRT_PRIORITY_HIGH).");
+        }
+    }
+}
+
+void FpsUnlocker::DisableRenderThreadMmcss() {
+    if (m_mmcssHandle && m_avrtModule) {
+        auto fnRevert = reinterpret_cast<FnAvRevertMmThreadCharacteristics>(
+            GetProcAddress(m_avrtModule, "AvRevertMmThreadCharacteristics"));
+        if (fnRevert) {
+            fnRevert(m_mmcssHandle);
+        }
+    }
+    m_mmcssHandle = nullptr;
+    if (m_avrtModule) {
+        FreeLibrary(m_avrtModule);
+        m_avrtModule = nullptr;
+    }
 }
 
 void FpsUnlocker::EnsureHighFpsEngineReady() {
@@ -206,6 +254,7 @@ size_t FpsUnlocker::GetActivePatchCount() const {
 void FpsUnlocker::ResetFrameStatsHistory() {
     m_stats.frameTimeHistory.fill(0.0f);
     m_stats.historyIndex = 0;
+    m_statsSortCounter = 0;
     m_nextDeadlineQpc = 0.0;
 }
 
@@ -278,7 +327,9 @@ void FpsUnlocker::HandleKeyDown(int vkCode) {
 
 void FpsUnlocker::SyncDxgiFrameLatency(ID3D11Device* device, bool lowLatency) {
     if (!device) return;
-    const int desired = lowLatency ? 1 : 3;
+    // Latency=2 keeps the 3-buffer swapchain + 3-slot FSR4 DX12 ring free from CPU backpressure stalls inside Present(),
+    // while our Front-Edge pacer already prevents queue buildup!
+    const int desired = lowLatency ? 2 : 3;
     if (m_appliedMaxLatency == desired) {
         return;
     }
@@ -309,6 +360,10 @@ void FpsUnlocker::OnBeforePresent(
     // Only disable VSync when actually running above 60 FPS (keep native 60 FPS safe!)
     if (!highFpsOn) {
         m_nextDeadlineQpc = 0.0;
+        LARGE_INTEGER frontQpc = {};
+        QueryPerformanceCounter(&frontQpc);
+        m_presentEnterQpc = frontQpc.QuadPart;
+        RecordFrontEdgeSample(frontQpc.QuadPart);
         return;
     }
 
@@ -319,18 +374,17 @@ void FpsUnlocker::OnBeforePresent(
         }
     }
 
-    // RTSS / Special K Front-Edge Sync Flat-Line Pacer:
-    // 1. Elevate Render Thread priority once so background OS tasks never preempt our spin-wait
+    // Master Front-Edge Sync Flat-Line Pacer:
+    // 1. Elevate Render Thread via MMCSS 'Games' (AVRT_PRIORITY_HIGH) + THREAD_PRIORITY_HIGHEST
     // 2. Flush DX11 + FSR 4 work to GPU IMMEDIATELY so GPU renders in parallel while CPU waits
-    // 3. Sleep via 0.5ms high-res WaitableTimer + pure QPC spin-wait to the exact microsecond deadline
-    // 4. Immediately return to m_origPresent() so consecutive flips land on a razor-flat straight line!
+    // 3. Sleep via 0.5ms high-res WaitableTimer + hybrid QPC spin-wait to the exact microsecond deadline
+    // 4. Record true Front-Edge msBetweenPresents & publish master PLL clock for Sim Thread
     if (flatLineOn) {
         if (!m_renderThreadBoosted) {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            EnableRenderThreadMmcss();
             m_renderThreadBoosted = true;
         }
-        // Only flush DX11 queue ahead of spin-wait when we actually have headroom before the deadline
-        // (avoids redundant double-flush before Present() when GPU-bound below target FPS)
         if (context && m_nextDeadlineQpc > 0.0) {
             LARGE_INTEGER nowChk = {};
             QueryPerformanceCounter(&nowChk);
@@ -342,63 +396,122 @@ void FpsUnlocker::OnBeforePresent(
     } else {
         m_nextDeadlineQpc = 0.0;
     }
+
+    LARGE_INTEGER frontQpc = {};
+    QueryPerformanceCounter(&frontQpc);
+    m_presentEnterQpc = frontQpc.QuadPart;
+    RecordFrontEdgeSample(frontQpc.QuadPart);
+    if (flatLineOn) {
+        engine.NotifyPresentClock(frontQpc.QuadPart, effectiveTarget);
+    }
+}
+
+void FpsUnlocker::RecordFrontEdgeSample(int64_t nowQpc) {
+    if (m_qpcFreq <= 0) {
+        return;
+    }
+
+    const double dtSec = static_cast<double>(nowQpc - m_lastFrameQpc) / static_cast<double>(m_qpcFreq);
+    m_lastFrameQpc = nowQpc;
+
+    const float dtMs = static_cast<float>(dtSec * 1000.0);
+    if (dtMs <= 0.01f || dtMs >= 1000.0f) {
+        return;
+    }
+
+    m_stats.currentFrameTimeMs = dtMs;
+    m_stats.currentFps = 1000.0f / dtMs;
+    m_stats.frameTimeHistory[m_stats.historyIndex] = dtMs;
+    m_stats.historyIndex = (m_stats.historyIndex + 1) % FrameStats::kHistorySize;
+    m_stats.frameCount++;
+
+    // Run rolling sort/percentile every 4 frames (or every frame during warm-up) to cut Render Thread overhead
+    m_statsSortCounter++;
+    if (m_stats.frameCount > 30 && (m_statsSortCounter & 3u) != 0u) {
+        return;
+    }
+
+    float sum = 0.0f;
+    float minV = 1000.0f;
+    float maxV = 0.0f;
+    std::array<float, FrameStats::kHistorySize> samples{};
+    size_t count = 0;
+    for (float v : m_stats.frameTimeHistory) {
+        if (v > 0.0f) {
+            samples[count++] = v;
+            sum += v;
+            minV = std::min(minV, v);
+            maxV = std::max(maxV, v);
+        }
+    }
+    if (count > 0) {
+        const float avgMs = sum / static_cast<float>(count);
+        m_stats.avgFps = avgMs > 0.0f ? (1000.0f / avgMs) : 0.0f;
+        m_stats.minFrameTimeMs = minV;
+        m_stats.maxFrameTimeMs = maxV;
+
+        // Exact rolling 1% Low FPS (average of the slowest ~1-2% frames in the rolling window)
+        const size_t lowCount = std::max<size_t>(1, (count + 50) / 100);
+        std::partial_sort(samples.begin(), samples.begin() + lowCount, samples.begin() + count, std::greater<float>());
+        float lowSum = 0.0f;
+        for (size_t i = 0; i < lowCount; ++i) {
+            lowSum += samples[i];
+        }
+        const float lowAvgMs = lowSum / static_cast<float>(lowCount);
+        m_stats.onePercentLowFps = lowAvgMs > 0.0f ? (1000.0f / lowAvgMs) : 0.0f;
+    }
 }
 
 void FpsUnlocker::OnAfterPresent() {
-    LARGE_INTEGER now = {};
-    QueryPerformanceCounter(&now);
+    if (m_qpcFreq <= 0) {
+        return;
+    }
+    LARGE_INTEGER afterQpc = {};
+    QueryPerformanceCounter(&afterQpc);
+    if (m_presentEnterQpc > 0 && afterQpc.QuadPart >= m_presentEnterQpc) {
+        const double callMs = static_cast<double>(afterQpc.QuadPart - m_presentEnterQpc) * 1000.0 / static_cast<double>(m_qpcFreq);
+        m_lastPresentCallMs = static_cast<float>(callMs);
+    }
 
-    if (m_qpcFreq > 0) {
-        const double dtSec = static_cast<double>(now.QuadPart - m_lastFrameQpc) / static_cast<double>(m_qpcFreq);
-        m_lastFrameQpc = now.QuadPart;
+    // Pump loading-screen failsafe watchdog & telemetry on Present thread
+    auto& engine = P5SHighFpsEngine::Get();
+    engine.OnPresentWatchdog(
+        m_stats.avgFps,
+        m_stats.onePercentLowFps,
+        m_stats.minFrameTimeMs,
+        m_stats.maxFrameTimeMs,
+        m_lastPresentCallMs
+    );
 
-        const float dtMs = static_cast<float>(dtSec * 1000.0);
-        if (dtMs > 0.01f && dtMs < 1000.0f) {
-            m_stats.currentFrameTimeMs = dtMs;
-            m_stats.currentFps = 1000.0f / dtMs;
-            m_stats.frameTimeHistory[m_stats.historyIndex] = dtMs;
-            m_stats.historyIndex = (m_stats.historyIndex + 1) % FrameStats::kHistorySize;
-            m_stats.frameCount++;
+    if (m_stats.frameCount > 300 && m_hitchLogCount < 25 &&
+        m_stats.currentFrameTimeMs > 25.0f && m_stats.currentFrameTimeMs < 5000.0f) {
+        const bool cooldownElapsed =
+            (m_lastHitchLogQpc == 0) ||
+            (afterQpc.QuadPart > m_lastHitchLogQpc &&
+             static_cast<double>(afterQpc.QuadPart - m_lastHitchLogQpc) / static_cast<double>(m_qpcFreq) >= 2.0);
+        if (cooldownElapsed) {
+            const auto texStats = mods::TextureOverrideEngine::Get().GetStats();
+            const uint64_t dSwaps = texStats.overrideHitCount - m_lastHitchTexSwaps;
+            const uint64_t dCache = texStats.cacheHitCount - m_lastHitchCacheHits;
+            m_lastHitchLogQpc = afterQpc.QuadPart;
+            m_lastHitchTexSwaps = texStats.overrideHitCount;
+            m_lastHitchCacheHits = texStats.cacheHitCount;
+            m_hitchLogCount++;
 
-            float sum = 0.0f;
-            float minV = 1000.0f;
-            float maxV = 0.0f;
-            std::array<float, FrameStats::kHistorySize> samples{};
-            size_t count = 0;
-            for (float v : m_stats.frameTimeHistory) {
-                if (v > 0.0f) {
-                    samples[count++] = v;
-                    sum += v;
-                    minV = std::min(minV, v);
-                    maxV = std::max(maxV, v);
-                }
-            }
-            if (count > 0) {
-                const float avgMs = sum / static_cast<float>(count);
-                m_stats.avgFps = avgMs > 0.0f ? (1000.0f / avgMs) : 0.0f;
-                m_stats.minFrameTimeMs = minV;
-                m_stats.maxFrameTimeMs = maxV;
-
-                // Exact rolling 1% Low FPS (average of the slowest ~1-2% frames in the rolling window)
-                const size_t lowCount = std::max<size_t>(1, (count + 50) / 100);
-                std::partial_sort(samples.begin(), samples.begin() + lowCount, samples.begin() + count, std::greater<float>());
-                float lowSum = 0.0f;
-                for (size_t i = 0; i < lowCount; ++i) {
-                    lowSum += samples[i];
-                }
-                const float lowAvgMs = lowSum / static_cast<float>(lowCount);
-                m_stats.onePercentLowFps = lowAvgMs > 0.0f ? (1000.0f / lowAvgMs) : 0.0f;
-            }
+            core::LogWarn(
+                "[PerfWatch] Hitch #%u: Frame=%.2f ms (PresentCall=%.2f ms, 1%%Low=%.1f, Sim=%.1f Hz, TexSwaps=%llu (+%llu), CacheHits=%llu (+%llu), ExtraVRAM=%.1f MB)",
+                m_hitchLogCount,
+                m_stats.currentFrameTimeMs,
+                m_lastPresentCallMs,
+                m_stats.onePercentLowFps,
+                engine.GetLiveSimFps(),
+                static_cast<unsigned long long>(texStats.overrideHitCount),
+                static_cast<unsigned long long>(dSwaps),
+                static_cast<unsigned long long>(texStats.cacheHitCount),
+                static_cast<unsigned long long>(dCache),
+                static_cast<double>(texStats.extraVramBytes) / (1024.0 * 1024.0)
+            );
         }
-
-        // Pump loading-screen failsafe watchdog & telemetry on Present thread
-        auto& engine = P5SHighFpsEngine::Get();
-        engine.OnPresentWatchdog(
-            m_stats.avgFps,
-            m_stats.onePercentLowFps,
-            m_stats.minFrameTimeMs,
-            m_stats.maxFrameTimeMs
-        );
     }
 }
 
@@ -422,11 +535,10 @@ void FpsUnlocker::WaitForNextFrame(int targetFps) {
 
     const int64_t targetQpc = static_cast<int64_t>(std::llround(m_nextDeadlineQpc));
 
-    // Stage 1: Sub-millisecond high-resolution WaitableTimer sleep with frame-budget-aware spin cushion
-    // (1.04ms @ 240 FPS, 1.39ms @ 180 FPS, 1.50ms @ <=165 FPS) so wakeup jitter never overshoots while
-    // preventing excessive busy-wait contention with the simulation thread at 180/240 FPS.
+    // Stage 1: Sub-millisecond high-resolution WaitableTimer sleep with generous Render-Thread spin cushion
+    // (2.20ms @ <=136 FPS, 1.67ms @ 180 FPS, 1.25ms @ 240 FPS) to absorb Windows 11 timer wakeup jitter.
     const double frameSec = 1.0 / static_cast<double>(targetFps);
-    const double spinCushionSec = std::clamp(frameSec * 0.25, 0.0008, 0.0015);
+    const double spinCushionSec = std::clamp(frameSec * 0.30, 0.0012, 0.0022);
     const double sleepThresholdSec = spinCushionSec + 0.0003;
     const double remainSec = static_cast<double>(targetQpc - now.QuadPart) / qpcFreqD;
     if (remainSec > sleepThresholdSec) {
@@ -445,19 +557,23 @@ void FpsUnlocker::WaitForNextFrame(int targetFps) {
         }
     }
 
-    // Stage 2: Pure QPC spin-wait for the final <= 1.6ms -> ~2 microsecond accuracy (razor-flat line!)
+    // Stage 2: Hybrid QPC spin-wait (YieldProcessor until final 30 us, then tight pure spin -> ~0.5 us precision!)
+    const int64_t tightSpinTicks = static_cast<int64_t>(qpcFreqD * 0.00003);
     while (true) {
         QueryPerformanceCounter(&now);
-        if (now.QuadPart >= targetQpc) {
+        const int64_t left = targetQpc - now.QuadPart;
+        if (left <= 0) {
             break;
         }
-        YieldProcessor();
+        if (left > tightSpinTicks) {
+            YieldProcessor();
+        }
     }
 
     // Phase-locked exact fractional advance (0.000 ms drift at 90 / 120 / 150 / 180 / 240 FPS!)
-    // If OS preemption somehow caused a huge overshoot (> half a frame), re-anchor instead of rushing next frame.
+    // Tight 8% frame overshoot threshold (~0.67 ms @ 120 FPS) prevents double-bad-frame rebound oscillations.
     const double exitD = static_cast<double>(now.QuadPart);
-    if (exitD - m_nextDeadlineQpc > frameTicksExact * 0.5) {
+    if (exitD - m_nextDeadlineQpc > frameTicksExact * 0.08) {
         m_nextDeadlineQpc = exitD + frameTicksExact;
     } else {
         m_nextDeadlineQpc += frameTicksExact;

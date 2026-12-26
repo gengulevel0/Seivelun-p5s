@@ -203,6 +203,7 @@ bool ConfigManager::Load(const std::filesystem::path& moduleDir) {
             else if (key == "ultrawidefixfov") g_config.ultrawideFixFov = ParseBool(val, g_config.ultrawideFixFov);
             else if (key == "ultrawidefixui") g_config.ultrawideFixUi = ParseBool(val, g_config.ultrawideFixUi);
             else if (key == "additionalfov" || key == "additionalfovdeg") g_config.additionalFovDeg = std::clamp(ParseFloat(val, g_config.additionalFovDeg), -15.0f, 35.0f);
+            else if (key == "highresdynamictext") g_config.highResDynamicText = ParseBool(val, g_config.highResDynamicText);
         } else if (section == "battleui") {
             if (key == "hidebattleui") g_config.hideBattleUi = ParseBool(val, g_config.hideBattleUi);
             else if (key == "hideplayerhpsp")    SetHudBit(g_config.battleHudMask, kHudBitPlayerHpSp,    ParseBool(val, true));
@@ -337,7 +338,8 @@ bool ConfigManager::Save() {
     ofs << "CustomHeight=" << g_config.customResHeight << "\n";
     ofs << "UltrawideFixFOV=" << (g_config.ultrawideFixFov ? "true" : "false") << "\n";
     ofs << "UltrawideFixUI=" << (g_config.ultrawideFixUi ? "true" : "false") << "\n";
-    ofs << "AdditionalFOV=" << g_config.additionalFovDeg << "\n\n";
+    ofs << "AdditionalFOV=" << g_config.additionalFovDeg << "\n";
+    ofs << "HighResDynamicText=" << (g_config.highResDynamicText ? "true" : "false") << "\n\n";
 
     ofs << "[BattleUI]\n";
     ofs << "HideBattleUI=" << (g_config.hideBattleUi ? "true" : "false") << "\n";

@@ -52,12 +52,16 @@ public:
     // g_FpsInt / g_FpsFloat exact for camera & physics!
     void SetExternalPacerActive(bool active);
 
+    // Lock-free Master-Slave PLL clock published by Render Thread right before Present()
+    void NotifyPresentClock(int64_t presentQpc, int targetFps);
+
     // Called from Present() as a failsafe watchdog: restores g_Divisor = 1 if simulation thread pauses
     // (e.g. inside blocking WaitFrames loops) and logs periodic speed + frametime telemetry.
-    void OnPresentWatchdog(float presentFps, float onePercentLowFps, float minMs, float maxMs);
+    void OnPresentWatchdog(float presentFps, float onePercentLowFps, float minMs, float maxMs, float presentCallMs = 0.0f);
 
     // Returns a thread-safe snapshot of current status + live simulation telemetry
     HighFpsEngineStatus GetStatus() const;
+    float GetLiveSimFps() const noexcept { return m_liveSimFps.load(std::memory_order_relaxed); }
 
     // Read live engine globals for HUD/overlay
     bool ReadLiveGlobals(int& outDivisor, int& outCapInt, float& outCapFloat) const;
@@ -138,6 +142,8 @@ private:
     std::atomic<float> m_effectiveSpeed{ 1.0f };
     std::atomic<uint64_t> m_simTickCount{ 0 };
     std::atomic<int64_t> m_lastSimTickQpc{ 0 };
+    std::atomic<int64_t> m_masterPresentQpc{ 0 };
+    std::atomic<int> m_masterPresentFps{ 0 };
 
     // Simulation-thread-only integrator & microsecond QPC pacer state
     // (never touched outside DetourUpdateFrameDeltaTime unless suspended)

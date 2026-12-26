@@ -115,6 +115,7 @@ struct Config {
     bool ultrawideFixFov = true;  // Hor+ aspect ratio & FOV fix
     bool ultrawideFixUi = true;   // Keep 2D UI centered at 16:9 (no stretching)
     float additionalFovDeg = 0.0f;// Extra FOV offset in degrees (-10..+30)
+    bool highResDynamicText = true; // 2x supersampled 4K dynamic UI text rendering
 
     // [BattleUI] (Granular HUD Toggle)
     bool hideBattleUi = false;

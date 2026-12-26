@@ -793,6 +793,8 @@ void P5SUpscalePipeline::OnClearDepthStencilView(
         std::lock_guard<std::mutex> lock(m_mutex);
         m_lastRenderW = desc.Width;
         m_lastRenderH = desc.Height;
+        m_atomicLastRenderW.store(desc.Width, std::memory_order_relaxed);
+        m_atomicLastRenderH.store(desc.Height, std::memory_order_relaxed);
         if (m_sceneDepthW != desc.Width || m_sceneDepthH != desc.Height) {
             core::LogInfo("[UpscalePipeline] Scene 3D Reverse-Z depth size -> %ux%u (display=%ux%u, mode=%s)",
                           desc.Width, desc.Height, m_displayW, m_displayH,
@@ -1535,6 +1537,8 @@ bool P5SUpscalePipeline::BeginDrawIndexedIntercept(
         }
         m_lastRenderW = job.renderW;
         m_lastRenderH = job.renderH;
+        m_atomicLastRenderW.store(job.renderW, std::memory_order_relaxed);
+        m_atomicLastRenderH.store(job.renderH, std::memory_order_relaxed);
         mirrorSrv = m_displayMirrorSrv.Get();
 
         // Swap SRV[0] only once m_displayMirrorTex has valid upscaled pixels (prevents black frame #1)
@@ -1693,6 +1697,8 @@ bool P5SUpscalePipeline::TryInterceptCopyResource(
         }
         m_lastRenderW = job.renderW;
         m_lastRenderH = job.renderH;
+        m_atomicLastRenderW.store(job.renderW, std::memory_order_relaxed);
+        m_atomicLastRenderH.store(job.renderH, std::memory_order_relaxed);
         bgraMirror = m_displayMirrorBgra.Get();
 
         const bool backendReady = (backend == core::UpscalerBackend::FSR4) ? m_fsr4.IsReady()
@@ -2032,15 +2038,18 @@ bool P5SUpscalePipeline::ExecuteUpscaleJob(ID3D11DeviceContext* immCtx, const Pe
         m_lastJitterX = dispatchJitterX;
         m_lastJitterY = dispatchJitterY;
         if (ok) {
+            const bool needStatusCopy = (m_upscaledFrames <= 2u || m_consecutiveErrors != 0u);
             m_consecutiveErrors = 0;
             m_mirrorHasValidContent = true;
             if (job.outputNeedsBgraMirror) {
                 m_bgraMirrorHasValidContent = true;
             }
             m_upscaledFrames++;
-            m_statusText = (backend == core::UpscalerBackend::FSR4) ? m_fsr4.StatusMessage()
-                         : (backend == core::UpscalerBackend::XeSS) ? m_xess.StatusMessage()
-                         : m_dlss.StatusMessage();
+            if (needStatusCopy) {
+                m_statusText = (backend == core::UpscalerBackend::FSR4) ? m_fsr4.StatusMessage()
+                             : (backend == core::UpscalerBackend::XeSS) ? m_xess.StatusMessage()
+                             : m_dlss.StatusMessage();
+            }
         } else {
             m_consecutiveErrors++;
         }

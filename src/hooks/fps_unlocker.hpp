@@ -85,6 +85,9 @@ private:
 
     void WaitForNextFrame(int targetFps);
     void SyncDxgiFrameLatency(ID3D11Device* device, bool lowLatency);
+    void RecordFrontEdgeSample(int64_t nowQpc);
+    void EnableRenderThreadMmcss();
+    void DisableRenderThreadMmcss();
 
     bool m_initialized = false;
     bool m_timerPeriodSet = false;
@@ -94,10 +97,20 @@ private:
     int m_presetIndex = 3; // 60, 90, 120, 150, 180, 240
     int m_appliedMaxLatency = -1;
     HANDLE m_hiResTimer = nullptr;
+    HMODULE m_avrtModule = nullptr;
+    HANDLE m_mmcssHandle = nullptr;
 
     int64_t m_qpcFreq = 0;
     int64_t m_lastFrameQpc = 0;
+    int64_t m_presentEnterQpc = 0;
     double m_nextDeadlineQpc = 0.0;
+    float m_lastPresentCallMs = 0.0f;
+    uint32_t m_statsSortCounter = 0;
+
+    int64_t m_lastHitchLogQpc = 0;
+    uint32_t m_hitchLogCount = 0;
+    uint64_t m_lastHitchTexSwaps = 0;
+    uint64_t m_lastHitchCacheHits = 0;
 
     FrameStats m_stats{};
     DiagnosticScanReport m_diagReport{};

@@ -114,6 +114,10 @@ enum class StrId {
     ChkUltrawideFixUi,
     HintUltrawideLive,
     StatusFovHookFmt,
+    ChkHighResDynamicText,
+    HintHighResDynamicText,
+    StatusHighResTextActiveFmt,
+    StatusHighResTextStandby,
 
     // Battle UI Branch (Master toggle + 14 granular elements)
     ChkHideBattleUi,

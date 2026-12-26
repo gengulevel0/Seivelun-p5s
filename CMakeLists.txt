@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 cmake_policy(SET CMP0141 NEW)
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT "Embedded" CACHE STRING "" FORCE)
-project(Seivelun-p5s VERSION 1.4.2 LANGUAGES C CXX)
+project(Seivelun-p5s VERSION 1.5.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -86,6 +86,8 @@ add_library(P5SModCore STATIC
     src/hooks/p5s_render_scale.cpp
     src/hooks/p5s_display_features.hpp
     src/hooks/p5s_display_features.cpp
+    src/hooks/p5s_highres_text.hpp
+    src/hooks/p5s_highres_text.cpp
     src/mods/texture_hash.hpp
     src/mods/mod_manager.hpp
     src/mods/mod_manager.cpp

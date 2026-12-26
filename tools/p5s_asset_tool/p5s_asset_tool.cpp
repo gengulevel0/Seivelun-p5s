@@ -373,7 +373,8 @@ struct ManifestRow {
     bool hasAlpha = false;
 };
 
-int CmdExtractUi(const fs::path& rscDir, const fs::path& workDir, int limitCount) {
+int CmdExtractUi(const fs::path& rscDir, const fs::path& workDir, int limitCount,
+                 uint32_t filterKtid, uint32_t minMaxDim) {
     const fs::path rdbPath = rscDir / "ScreenLayout.rdb";
     const fs::path binPath = rscDir / "ScreenLayout.rdb.bin";
 
@@ -404,6 +405,10 @@ int CmdExtractUi(const fs::path& rscDir, const fs::path& workDir, int limitCount
         std::memcpy(&typeKtid, rdb.data() + pos + 40, 4);
 
         if (typeKtid == 0xAFBEC60Cu) {
+            if (filterKtid != 0 && fileKtid != filterKtid) {
+                pos += static_cast<size_t>((entrySize + 3ULL) & ~3ULL);
+                continue;
+            }
             std::string loc(reinterpret_cast<const char*>(rdb.data() + pos + entrySize - strSize),
                             static_cast<size_t>(strSize));
             while (!loc.empty() && loc.back() == '\0') loc.pop_back();
@@ -510,8 +515,9 @@ int CmdExtractUi(const fs::path& rscDir, const fs::path& workDir, int limitCount
                         dataOff = tp + 8 + extSz;
                     }
 
-                    // Skip tiny placeholder/solid textures (< 32px) or already >= 4096px
-                    if (w < 32 || h < 32 || std::max(w, h) >= 4096) {
+                    // Skip tiny placeholder/solid textures (< 32px) or already >= 8192px
+                    if (w < 32 || h < 32 || std::max(w, h) >= 8192 ||
+                        (minMaxDim > 0 && std::max(w, h) < minMaxDim)) {
                         skippedTiny.fetch_add(1);
                         continue;
                     }
@@ -720,7 +726,7 @@ int CmdMergeRgba(const fs::path& workDir) {
 int main(int argc, char** argv) {
     if (argc < 3) {
         std::printf("Usage:\n");
-        std::printf("  p5s_asset_tool extract-ui <motor_rsc_dir> <work_dir> [--limit N]\n");
+        std::printf("  p5s_asset_tool extract-ui <motor_rsc_dir> <work_dir> [--limit N] [--ktid 0xHEX] [--min-maxdim N]\n");
         std::printf("  p5s_asset_tool merge-rgba <work_dir>\n");
         return 1;
     }
@@ -728,10 +734,19 @@ int main(int argc, char** argv) {
     const std::string cmd = argv[1];
     if (cmd == "extract-ui" && argc >= 4) {
         int limit = 0;
-        if (argc >= 6 && std::string(argv[4]) == "--limit") {
-            limit = std::stoi(argv[5]);
+        uint32_t filterKtid = 0;
+        uint32_t minMaxDim = 0;
+        for (int i = 4; i < argc; ++i) {
+            const std::string arg = argv[i];
+            if (arg == "--limit" && i + 1 < argc) {
+                limit = std::stoi(argv[++i]);
+            } else if (arg == "--ktid" && i + 1 < argc) {
+                filterKtid = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 0));
+            } else if (arg == "--min-maxdim" && i + 1 < argc) {
+                minMaxDim = static_cast<uint32_t>(std::stoul(argv[++i], nullptr, 10));
+            }
         }
-        return CmdExtractUi(argv[2], argv[3], limit);
+        return CmdExtractUi(argv[2], argv[3], limit, filterKtid, minMaxDim);
     }
     if (cmd == "merge-rgba" && argc >= 3) {
         return CmdMergeRgba(argv[2]);

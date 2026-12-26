@@ -1189,6 +1189,11 @@ void __fastcall P5SHighFpsEngine::DetourUpdateFrameDeltaTime(void* app) {
 // Keeps Simulation Thread locked 1:1 with targetFps (exact 120.000/180.000/240.000 Hz,
 // bit-exact CaveStep, 1.000x speed, zero VFX drops!) while eliminating ±2ms Sleep() jitter!
 // CRITICAL: 100% lock-free (zero mutexes, zero allocations, zero logging).
+void P5SHighFpsEngine::NotifyPresentClock(int64_t presentQpc, int targetFps) {
+    m_masterPresentFps.store(targetFps, std::memory_order_relaxed);
+    m_masterPresentQpc.store(presentQpc, std::memory_order_release);
+}
+
 void P5SHighFpsEngine::PaceSimulationTick() {
     if (!m_cfgActive.load(std::memory_order_acquire) ||
         !m_cfgExternalPacer.load(std::memory_order_acquire) ||
@@ -1204,6 +1209,7 @@ void P5SHighFpsEngine::PaceSimulationTick() {
     }
 
     if (!m_simThreadBoosted) {
+        // Keep Sim Thread one notch below Render Thread (HIGHEST) so Render Thread always wins ties
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         m_simThreadBoosted = true;
     }
@@ -1224,13 +1230,30 @@ void P5SHighFpsEngine::PaceSimulationTick() {
         return;
     }
 
+    // Gentle lock-free Master-Slave PLL servo: locks Sim Thread phase to +0.10 frame after Render Thread's
+    // Present() (~0.83ms @ 120 FPS), giving Sim Thread the full remaining ~7.5ms window before next flip
+    // with zero producer-consumer cliff contention!
+    const int64_t masterPresentQpc = m_masterPresentQpc.load(std::memory_order_acquire);
+    if (masterPresentQpc > 0 &&
+        m_masterPresentFps.load(std::memory_order_relaxed) == targetFps &&
+        std::fabs(nowD - static_cast<double>(masterPresentQpc)) < frameTicksExact * 3.0) {
+        const double desiredAnchor = static_cast<double>(masterPresentQpc) + frameTicksExact * 0.10;
+        double phaseErr = std::fmod(m_simNextDeadlineQpc - desiredAnchor, frameTicksExact);
+        if (phaseErr > frameTicksExact * 0.5)  phaseErr -= frameTicksExact;
+        if (phaseErr < -frameTicksExact * 0.5) phaseErr += frameTicksExact;
+        if (std::fabs(phaseErr) > frameTicksExact * 0.03) {
+            const double maxStep = frameTicksExact * 0.02;
+            const double nudge = std::clamp(phaseErr * 0.15, -maxStep, maxStep);
+            m_simNextDeadlineQpc -= nudge;
+        }
+    }
+
     const int64_t targetQpc = static_cast<int64_t>(std::llround(m_simNextDeadlineQpc));
     const double remainSec = static_cast<double>(targetQpc - now.QuadPart) / qpcFreqD;
 
-    // Stage 1: High-resolution waitable timer with frame-budget-aware spin cushion
-    // (1.04ms @ 240 FPS, 1.39ms @ 180 FPS, 1.50ms @ <=165 FPS — avoids dual-thread spin contention)
+    // Stage 1: Lean high-resolution waitable timer spin cushion (<= 1.0ms) so Sim Thread never fights Render Thread
     const double frameSec = 1.0 / static_cast<double>(targetFps);
-    const double spinCushionSec = std::clamp(frameSec * 0.25, 0.0008, 0.0015);
+    const double spinCushionSec = std::clamp(frameSec * 0.15, 0.0006, 0.0010);
     const double sleepThresholdSec = spinCushionSec + 0.0003;
     if (remainSec > sleepThresholdSec) {
         const double sleepSec = remainSec - spinCushionSec;
@@ -1254,7 +1277,7 @@ void P5SHighFpsEngine::PaceSimulationTick() {
     }
 
     const double exitD = static_cast<double>(now.QuadPart);
-    if (exitD - m_simNextDeadlineQpc > frameTicksExact * 0.5) {
+    if (exitD - m_simNextDeadlineQpc > frameTicksExact * 0.25) {
         m_simNextDeadlineQpc = exitD + frameTicksExact;
     } else {
         m_simNextDeadlineQpc += frameTicksExact;
@@ -1368,7 +1391,7 @@ void P5SHighFpsEngine::OnSimulationTick() {
     m_effectiveSpeed.store(static_cast<float>((simFpsD * activeStep) / 60.0), std::memory_order_relaxed);
 }
 
-void P5SHighFpsEngine::OnPresentWatchdog(float presentFps, float onePercentLowFps, float minMs, float maxMs) {
+void P5SHighFpsEngine::OnPresentWatchdog(float presentFps, float onePercentLowFps, float minMs, float maxMs, float presentCallMs) {
     if (!m_status.initialized || !m_cfgActive.load(std::memory_order_relaxed) || m_qpcFreq <= 0) {
         return;
     }
@@ -1401,18 +1424,19 @@ void P5SHighFpsEngine::OnPresentWatchdog(float presentFps, float onePercentLowFp
             ReadLiveGlobals(div, capInt, capFloat);
             const int tgt = m_cfgTargetFps.load(std::memory_order_relaxed);
             core::LogInfo(
-                "[HighFpsEngine] Telemetry #%u: Present=%.1f FPS (1%%Low=%.1f, %.2f..%.2f ms) | Sim=%.1f Hz | Step=%.4f | Speed=%.3fx | CapInt=%d (%.0f) | Pacer=%s | Target=%d",
+                "[HighFpsEngine] Telemetry #%u: Present=%.1f FPS (1%%Low=%.1f, %.2f..%.2f ms, Call=%.2f ms) | Sim=%.1f Hz | Step=%.4f | Speed=%.3fx | CapInt=%d (%.0f) | Pacer=%s | Target=%d",
                 m_heartbeatCount,
                 presentFps,
                 onePercentLowFps,
                 minMs,
                 maxMs,
+                presentCallMs,
                 m_liveSimFps.load(std::memory_order_relaxed),
                 m_liveStep.load(std::memory_order_relaxed),
                 m_effectiveSpeed.load(std::memory_order_relaxed),
                 capInt,
                 capFloat,
-                m_cfgExternalPacer.load(std::memory_order_relaxed) ? "RTSS-FlatLine" : "Native",
+                m_cfgExternalPacer.load(std::memory_order_relaxed) ? "PLL-FlatLine" : "Native",
                 tgt
             );
         }

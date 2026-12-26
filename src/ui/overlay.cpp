@@ -9,6 +9,7 @@
 #include "hooks/fps_unlocker.hpp"
 #include "hooks/p5s_display_features.hpp"
 #include "hooks/p5s_highfps_engine.hpp"
+#include "hooks/p5s_highres_text.hpp"
 #include "hooks/p5s_render_scale.hpp"
 #include "mods/mod_manager.hpp"
 #include "mods/plugin_manager.hpp"
@@ -812,51 +813,81 @@ void Overlay::Render(ID3D11DeviceContext* context, ID3D11RenderTargetView* rtv) 
 
 void Overlay::DrawTelemetryBanner() {
     const auto& cfg = core::ConfigManager::Get();
-    const auto& unlocker = hooks::FpsUnlocker::Get();
-    const auto& stats = unlocker.GetStats();
+    const auto& stats = hooks::FpsUnlocker::Get().GetStats();
     const auto& gpu = hooks::D3D11Hook::Get().GetGraphicsInfo();
-    const auto uStatus = upscaler::P5SUpscalePipeline::Get().GetStatus();
+    uint32_t uRenW = 0, uRenH = 0, uDispW = 0, uDispH = 0;
+    upscaler::P5SUpscalePipeline::Get().GetFastHudMetrics(uRenW, uRenH, uDispW, uDispH);
     const float hScale = std::clamp(cfg.hudScale, 0.75f, 1.80f);
 
-    struct HudSegment {
-        std::string text;
-        std::string widthRef; // Worst-case template string so column width NEVER jitters on digit changes
+    // Zero-allocation fixed stack buffer (eliminates per-frame heap allocs & mutex locks on Render Thread!)
+    struct FastHudSegment {
+        char text[96];
+        char widthRef[96];
     };
-    std::vector<HudSegment> segs;
-    segs.reserve(7);
+    FastHudSegment segs[7]{};
+    int segCount = 0;
+
+    auto pushSeg = [&](const char* txt, const char* ref) {
+        if (segCount >= 7) return;
+        std::snprintf(segs[segCount].text, sizeof(segs[segCount].text), "%s", txt);
+        std::snprintf(segs[segCount].widthRef, sizeof(segs[segCount].widthRef), "%s", ref);
+        segCount++;
+    };
 
     char part[96];
     if (cfg.hudShowBrand) {
-        const std::string brand = "Seivelun v" SEIVELUN_VERSION;
-        segs.push_back({ brand, brand });
+        static constexpr const char* kBrand = "Seivelun v" SEIVELUN_VERSION;
+        pushSeg(kBrand, kBrand);
     }
     if (cfg.hudShowFps) {
         std::snprintf(part, sizeof(part), "%5.1f FPS", stats.avgFps);
-        segs.push_back({ part, "999.9 FPS" });
+        pushSeg(part, "999.9 FPS");
     }
     if (cfg.hudShowLow) {
         std::snprintf(part, sizeof(part), "1%%Low %5.1f", stats.onePercentLowFps);
-        segs.push_back({ part, "1%Low 999.9" });
+        pushSeg(part, "1%Low 999.9");
     }
     if (cfg.hudShowFrametime) {
         std::snprintf(part, sizeof(part), "%5.2f ms", stats.currentFrameTimeMs);
-        segs.push_back({ part, "99.99 ms" });
+        pushSeg(part, "99.99 ms");
     }
     if (cfg.hudShowUpscaler) {
-        const std::string tag = FormatCompactUpscalerTag(cfg);
-        segs.push_back({ tag, tag });
+        const char* bk = nullptr;
+        switch (cfg.upscalerBackend) {
+            case core::UpscalerBackend::DLSS: bk = "DLSS"; break;
+            case core::UpscalerBackend::FSR4: bk = "FSR4"; break;
+            case core::UpscalerBackend::XeSS: bk = "XeSS"; break;
+            case core::UpscalerBackend::None:
+            default: break;
+        }
+        if (!bk) {
+            std::snprintf(part, sizeof(part), "SR:%s", Tr(StrId::MiniHudOff));
+        } else {
+            const char* qTag = "0.7x";
+            switch (cfg.upscalerQuality) {
+                case core::UpscalerQuality::SuperSample20: qTag = "2.0x"; break;
+                case core::UpscalerQuality::SuperSample15: qTag = "1.5x"; break;
+                case core::UpscalerQuality::NativeAA:      qTag = (cfg.upscalerBackend == core::UpscalerBackend::DLSS) ? "DLAA" : "NativeAA"; break;
+                case core::UpscalerQuality::UltraQuality:  qTag = "0.8x"; break;
+                case core::UpscalerQuality::Quality:       qTag = "0.7x"; break;
+                case core::UpscalerQuality::Balanced:      qTag = "0.6x"; break;
+                case core::UpscalerQuality::Performance:   qTag = "0.5x"; break;
+            }
+            std::snprintf(part, sizeof(part), "%s %s", bk, qTag);
+        }
+        pushSeg(part, part);
     }
     if (cfg.hudShowResolution) {
-        const uint32_t dispW = gpu.backBufferWidth > 0 ? gpu.backBufferWidth : uStatus.displayWidth;
-        const uint32_t dispH = gpu.backBufferHeight > 0 ? gpu.backBufferHeight : uStatus.displayHeight;
-        const uint32_t renW  = uStatus.renderWidth > 0 ? uStatus.renderWidth : dispW;
-        const uint32_t renH  = uStatus.renderHeight > 0 ? uStatus.renderHeight : dispH;
+        const uint32_t dispW = gpu.backBufferWidth > 0 ? gpu.backBufferWidth : uDispW;
+        const uint32_t dispH = gpu.backBufferHeight > 0 ? gpu.backBufferHeight : uDispH;
+        const uint32_t renW  = uRenW > 0 ? uRenW : dispW;
+        const uint32_t renH  = uRenH > 0 ? uRenH : dispH;
         std::snprintf(part, sizeof(part), "%ux%u-%ux%u", renW, renH, dispW, dispH);
-        segs.push_back({ part, part });
+        pushSeg(part, part);
     }
-    if (cfg.hudShowBrand || segs.empty()) {
-        const std::string hint = std::string("[Insert] ") + Tr(StrId::MiniHudMenuHint);
-        segs.push_back({ hint, hint });
+    if (cfg.hudShowBrand || segCount == 0) {
+        std::snprintf(part, sizeof(part), "[Insert] %s", Tr(StrId::MiniHudMenuHint));
+        pushSeg(part, part);
     }
 
     ImGui::SetNextWindowPos(ImVec2(14.0f, 14.0f), ImGuiCond_Always);
@@ -875,16 +906,16 @@ void Overlay::DrawTelemetryBanner() {
         ImGui::SetWindowFontScale(hScale);
         const float sepW = ImGui::CalcTextSize(" | ").x;
         float curX = ImGui::GetCursorPosX();
-        for (size_t i = 0; i < segs.size(); ++i) {
+        for (int i = 0; i < segCount; ++i) {
             if (i > 0) {
                 ImGui::SameLine(curX, 0.0f);
                 ImGui::TextDisabled(" | ");
                 curX += sepW;
                 ImGui::SameLine(curX, 0.0f);
             }
-            const float refW = std::max(ImGui::CalcTextSize(segs[i].widthRef.c_str()).x,
-                                        ImGui::CalcTextSize(segs[i].text.c_str()).x);
-            ImGui::TextUnformatted(segs[i].text.c_str());
+            const float refW = std::max(ImGui::CalcTextSize(segs[i].widthRef).x,
+                                        ImGui::CalcTextSize(segs[i].text).x);
+            ImGui::TextUnformatted(segs[i].text);
             curX += refW;
         }
         // Reserve exact fixed right edge so window width stays 100% locked across digit changes
@@ -1195,9 +1226,18 @@ void Overlay::DrawUpscalerBranch() {
     const uint32_t dispW = gpu.backBufferWidth > 0 ? gpu.backBufferWidth : uStatus.displayWidth;
     const uint32_t dispH = gpu.backBufferHeight > 0 ? gpu.backBufferHeight : uStatus.displayHeight;
 
+    char vramBuf[48] = {};
+    if (gpu.dedicatedVideoMemoryMB >= 1024ULL) {
+        const double vramGB = static_cast<double>(gpu.dedicatedVideoMemoryMB) / 1024.0;
+        std::snprintf(vramBuf, sizeof(vramBuf), "%.1f GB / %llu MB",
+                      vramGB, static_cast<unsigned long long>(gpu.dedicatedVideoMemoryMB));
+    } else {
+        std::snprintf(vramBuf, sizeof(vramBuf), "%llu MB",
+                      static_cast<unsigned long long>(gpu.dedicatedVideoMemoryMB));
+    }
     ImGui::Text(Tr(StrId::GpuInfoFmt),
                 gpu.adapterName.c_str(),
-                static_cast<unsigned long long>(gpu.dedicatedVideoMemoryMB),
+                vramBuf,
                 dispW, dispH);
 
     const bool statusGood = uStatus.activeThisFrame ||
@@ -1491,6 +1531,25 @@ void Overlay::DrawDisplayBranch() {
     ImGui::TextDisabled(Tr(StrId::StatusFovHookFmt),
                         st.fovHookActive ? "Active" : "Inactive",
                         (cfg.ultrawideFixUi && isNon169) ? "Active (16:9 Centered)" : "Standby (16:9 Native)");
+
+    ImGui::Separator();
+    if (ImGui::Checkbox(Tr(StrId::ChkHighResDynamicText), &cfg.highResDynamicText)) {
+        core::ConfigManager::Save();
+    }
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextDisabled("%s", Tr(StrId::HintHighResDynamicText));
+    ImGui::PopTextWrapPos();
+
+    const auto txtSt = hooks::P5SHighResText::Get().GetStatus();
+    if (cfg.highResDynamicText && curH > 1080u && (txtSt.activeThisSession || txtSt.perElemUpgradedCount > 0u)) {
+        ImGui::TextColored(sem.ok, Tr(StrId::StatusHighResTextActiveFmt),
+                           txtSt.activeScale,
+                           txtSt.sharedOrigW, txtSt.sharedOrigH,
+                           txtSt.sharedHiW, txtSt.sharedHiH,
+                           txtSt.perElemUpgradedCount);
+    } else {
+        ImGui::TextDisabled("%s", Tr(StrId::StatusHighResTextStandby));
+    }
 }
 
 void Overlay::DrawBattleUiBranch() {

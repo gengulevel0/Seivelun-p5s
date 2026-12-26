@@ -92,6 +92,15 @@ public:
     void OnAfterExecuteCommandList(ID3D11DeviceContext* immCtx, ID3D11CommandList* cmdList);
 
     UpscalePipelineStatus GetStatus() const;
+    // Lock-free zero-allocation snapshot for per-frame HUD rendering
+    void GetFastHudMetrics(uint32_t& outRenderW, uint32_t& outRenderH, uint32_t& outDisplayW, uint32_t& outDisplayH) const {
+        const uint32_t lw = m_atomicLastRenderW.load(std::memory_order_relaxed);
+        const uint32_t lh = m_atomicLastRenderH.load(std::memory_order_relaxed);
+        outRenderW = (lw > 0u) ? lw : m_atomicSceneW.load(std::memory_order_relaxed);
+        outRenderH = (lh > 0u) ? lh : m_atomicSceneH.load(std::memory_order_relaxed);
+        outDisplayW = m_atomicDisplayW.load(std::memory_order_relaxed);
+        outDisplayH = m_atomicDisplayH.load(std::memory_order_relaxed);
+    }
     bool& ResetEachFrameFlag() { return m_resetEachFrame; }
     bool& SplitCompareFlag() { return m_splitCompare; }
     bool& EnableJitterFlag() { return m_enableJitter; }
@@ -235,6 +244,8 @@ private:
     std::atomic<uint32_t> m_atomicSceneH{0};
     std::atomic<uint32_t> m_atomicDisplayW{0};
     std::atomic<uint32_t> m_atomicDisplayH{0};
+    std::atomic<uint32_t> m_atomicLastRenderW{0};
+    std::atomic<uint32_t> m_atomicLastRenderH{0};
     std::atomic<float> m_atomicVpJitterX{0.0f};
     std::atomic<float> m_atomicVpJitterY{0.0f};
     std::atomic<bool> m_atomicCanJitter{false};

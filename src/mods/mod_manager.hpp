@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -58,6 +59,7 @@ public:
     // Fast lock-shared runtime lookups (called from D3D11 and RDB hooks)
     bool HasTextureOverrides() const;
     bool HasRdbOverrides() const;
+    uint64_t GetGeneration() const noexcept;
     std::optional<std::filesystem::path> FindTextureByHash(uint64_t mip0Hash) const;
     std::optional<std::filesystem::path> FindRdbLooseFile(uint32_t ktid) const;
 
@@ -75,6 +77,9 @@ private:
     std::vector<ModEntry> m_mods;
     std::unordered_map<uint64_t, std::filesystem::path> m_textureByHash;
     std::unordered_map<uint32_t, std::filesystem::path> m_rdbByKtid;
+    std::atomic<bool> m_hasTextureOverrides{false};
+    std::atomic<bool> m_hasRdbOverrides{false};
+    std::atomic<uint64_t> m_generation{1};
     ModSummaryStats m_stats{};
 };
 

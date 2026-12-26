@@ -1,4 +1,5 @@
 #include "hooks/p5s_display_features.hpp"
+#include "hooks/p5s_highres_text.hpp"
 #include "hooks/hook_manager.hpp"
 #include "mods/plugin_manager.hpp"
 #include "core/config.hpp"
@@ -359,12 +360,14 @@ void P5SDisplayFeatures::EnsureRuntimeHooksReady() {
     }
 
     m_runtimeHooksInstalled = true;
+    P5SHighResText::Get().EnsureRuntimeHooksReady();
 }
 
 void P5SDisplayFeatures::UpdateDisplayDimensions(uint32_t width, uint32_t height) {
     if (width > 0 && height > 0) {
         m_displayW.store(width, std::memory_order_relaxed);
         m_displayH.store(height, std::memory_order_relaxed);
+        P5SHighResText::Get().UpdateDisplayDimensions(width, height);
     }
 }
 
@@ -523,6 +526,7 @@ DisplayFeaturesStatus P5SDisplayFeatures::GetStatus() const {
 }
 
 void P5SDisplayFeatures::Shutdown() {
+    P5SHighResText::Get().Shutdown();
     SetProjectionJitter(false, 0.0f, 0.0f);
     RestoreHiddenA8Flags();
     if (m_customResPatched) {

@@ -688,38 +688,43 @@ void D3D11Hook::HandleFrameStart(IDXGISwapChain* swapChain, const char* sourceNa
     }
 
     auto& cfg = core::ConfigManager::Get();
-    const bool insertDown = (GetAsyncKeyState(cfg.menuHotkey) & 0x8000) != 0;
-    const bool homeDown   = (GetAsyncKeyState(cfg.toggleMiniHudHotkey) & 0x8000) != 0;
-    const bool f8Down     = (GetAsyncKeyState(cfg.toggleFpsHotkey) & 0x8000) != 0;
-    const bool f9Down     = (GetAsyncKeyState(cfg.cyclePresetHotkey) & 0x8000) != 0;
-    const bool f10Down    = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
-    const bool f11Down    = (GetAsyncKeyState(cfg.toggleBattleUiHotkey) & 0x8000) != 0;
+    // Throttle GetAsyncKeyState win32k syscalls to ~60Hz (16ms) to remove per-frame Render Thread jitter
+    const uint64_t nowHotkeyMs = GetTickCount64();
+    if (nowHotkeyMs - m_lastHotkeyPollMs >= 16ULL) {
+        m_lastHotkeyPollMs = nowHotkeyMs;
+        const bool insertDown = (GetAsyncKeyState(cfg.menuHotkey) & 0x8000) != 0;
+        const bool homeDown   = (GetAsyncKeyState(cfg.toggleMiniHudHotkey) & 0x8000) != 0;
+        const bool f8Down     = (GetAsyncKeyState(cfg.toggleFpsHotkey) & 0x8000) != 0;
+        const bool f9Down     = (GetAsyncKeyState(cfg.cyclePresetHotkey) & 0x8000) != 0;
+        const bool f10Down    = (GetAsyncKeyState(VK_F10) & 0x8000) != 0;
+        const bool f11Down    = (GetAsyncKeyState(cfg.toggleBattleUiHotkey) & 0x8000) != 0;
 
-    if (insertDown && !m_prevInsertDown) {
-        ui::Overlay::Get().ToggleVisible();
+        if (insertDown && !m_prevInsertDown) {
+            ui::Overlay::Get().ToggleVisible();
+        }
+        if (homeDown && !m_prevHomeDown) {
+            cfg.showMiniHud = !cfg.showMiniHud;
+            core::LogInfo("[D3D11Hook] Mini HUD toggled via Home -> %s", cfg.showMiniHud ? "VISIBLE" : "HIDDEN");
+        }
+        if (f8Down && !m_prevF8Down) {
+            FpsUnlocker::Get().ToggleHighFps();
+        }
+        if (f9Down && !m_prevF9Down) {
+            FpsUnlocker::Get().CyclePreset();
+        }
+        if (f10Down && !m_prevF10Down) {
+            D3D11PipelineTracer::Get().RequestCapture();
+        }
+        if (f11Down && !m_prevF11Down) {
+            P5SDisplayFeatures::Get().ToggleHideBattleUi();
+        }
+        m_prevInsertDown = insertDown;
+        m_prevHomeDown = homeDown;
+        m_prevF8Down = f8Down;
+        m_prevF9Down = f9Down;
+        m_prevF10Down = f10Down;
+        m_prevF11Down = f11Down;
     }
-    if (homeDown && !m_prevHomeDown) {
-        cfg.showMiniHud = !cfg.showMiniHud;
-        core::LogInfo("[D3D11Hook] Mini HUD toggled via Home -> %s", cfg.showMiniHud ? "VISIBLE" : "HIDDEN");
-    }
-    if (f8Down && !m_prevF8Down) {
-        FpsUnlocker::Get().ToggleHighFps();
-    }
-    if (f9Down && !m_prevF9Down) {
-        FpsUnlocker::Get().CyclePreset();
-    }
-    if (f10Down && !m_prevF10Down) {
-        D3D11PipelineTracer::Get().RequestCapture();
-    }
-    if (f11Down && !m_prevF11Down) {
-        P5SDisplayFeatures::Get().ToggleHideBattleUi();
-    }
-    m_prevInsertDown = insertDown;
-    m_prevHomeDown = homeDown;
-    m_prevF8Down = f8Down;
-    m_prevF9Down = f9Down;
-    m_prevF10Down = f10Down;
-    m_prevF11Down = f11Down;
 
     m_presentFrames++;
     if (m_presentFrames == 1 || m_presentFrames == 2 || m_presentFrames == 60) {

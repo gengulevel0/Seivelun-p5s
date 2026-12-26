@@ -426,6 +426,8 @@ void ModManager::RescanAndRebuild() {
 void ModManager::RebuildActiveMapsLocked() {
     m_textureByHash.clear();
     m_rdbByKtid.clear();
+    m_hasTextureOverrides.store(false, std::memory_order_relaxed);
+    m_hasRdbOverrides.store(false, std::memory_order_relaxed);
     m_stats = {};
     m_stats.totalMods = static_cast<uint32_t>(m_mods.size());
 
@@ -471,6 +473,9 @@ void ModManager::RebuildActiveMapsLocked() {
 
     m_stats.indexedTextures = static_cast<uint32_t>(m_textureByHash.size());
     m_stats.indexedRdbFiles = static_cast<uint32_t>(m_rdbByKtid.size());
+    m_hasTextureOverrides.store(!m_textureByHash.empty(), std::memory_order_release);
+    m_hasRdbOverrides.store(!m_rdbByKtid.empty(), std::memory_order_release);
+    m_generation.fetch_add(1, std::memory_order_release);
 }
 
 std::filesystem::path ModManager::EnsureIdrkWrappedFile(uint32_t ktid, const std::filesystem::path& srcPath) const {
@@ -599,13 +604,15 @@ void ModManager::SetModPriority(const std::string& folderName, int priority) {
 }
 
 bool ModManager::HasTextureOverrides() const {
-    std::shared_lock lock(m_mutex);
-    return !m_textureByHash.empty();
+    return m_hasTextureOverrides.load(std::memory_order_acquire);
 }
 
 bool ModManager::HasRdbOverrides() const {
-    std::shared_lock lock(m_mutex);
-    return !m_rdbByKtid.empty();
+    return m_hasRdbOverrides.load(std::memory_order_acquire);
+}
+
+uint64_t ModManager::GetGeneration() const noexcept {
+    return m_generation.load(std::memory_order_acquire);
 }
 
 std::optional<std::filesystem::path> ModManager::FindTextureByHash(uint64_t mip0Hash) const {
